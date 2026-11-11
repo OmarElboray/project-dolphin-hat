@@ -1,0 +1,358 @@
+"""Project Dolphin Hat v2.0 - 1D Physiological Waveform VAE.
+
+Architectural highlights:
+- Strided 1D convolutions (strictly NO destructive global pooling).
+- Deterministic edge encoder mode: strips out Gaussian stochastic sampling (eps ~ N(0, I))
+  and skips log_var computation for MCU firmware parity.
+- Quantization-Aware Training (QAT) support with INT8 / INT16 bottleneck options.
+- Latent-Shift Fine-Tuning: freezes quantized encoder and fine-tunes the floating-point
+  server decoder directly on discrete quantized latent outputs to eliminate fixed-point rounding drift.
+"""
+
+from typing import Tuple, Dict, Any, Optional
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+
+from ml_pipeline.quantization import (
+    compute_quantization_params,
+    quantize_to_int,
+    dequantize_from_int,
+    FakeQuantizeSTE,
+)
+
+
+class Conv1DBlock(nn.Module):
+    """1D Strided Convolutional block with LeakyReLU activation."""
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int,
+                 stride: int, padding: int):
+        super().__init__()
+        self.conv = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            bias=True
+        )
+        self.act = nn.LeakyReLU(negative_slope=0.1, inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.conv(x))
+
+
+class TransposeConv1DBlock(nn.Module):
+    """1D Transposed Convolutional block for morphological upsampling."""
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int,
+                 stride: int, padding: int, output_padding: int = 1):
+        super().__init__()
+        self.deconv = nn.ConvTranspose1d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+            bias=True
+        )
+        self.act = nn.LeakyReLU(negative_slope=0.1, inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(self.deconv(x))
+
+
+class Biotelemetry1DEncoder(nn.Module):
+    """Deterministic Edge-compatible 1D Convolutional Encoder.
+
+    Downsamples input time-series waveforms via 4 progressive stride-2 stages
+    (total downsampling factor = 16x) without global pooling to preserve phase and
+    spatial/temporal localized peak features.
+    """
+
+    def __init__(self, in_channels: int = 1, input_length: int = 256,
+                 latent_dim: int = 16, bottleneck_bits: int = 8):
+        super().__init__()
+        self.in_channels = in_channels
+        self.input_length = input_length
+        self.latent_dim = latent_dim
+        self.bottleneck_bits = bottleneck_bits  # 8 for INT8, 16 for INT16
+
+        # Feature extraction layers (Strided 1D Convolutions)
+        # 256 -> 128 -> 64 -> 32 -> 16
+        self.stage1 = Conv1DBlock(in_channels, 16, kernel_size=7, stride=2, padding=3)
+        self.stage2 = Conv1DBlock(16, 32, kernel_size=5, stride=2, padding=2)
+        self.stage3 = Conv1DBlock(32, 64, kernel_size=5, stride=2, padding=2)
+        self.stage4 = Conv1DBlock(64, 64, kernel_size=5, stride=2, padding=2)
+
+        self.flattened_dim = 64 * (input_length // 16)
+
+        # Projection heads
+        # mu head is used on both server & MCU
+        self.fc_mu = nn.Linear(self.flattened_dim, latent_dim)
+        # log_var head is used ONLY during server-side VAE training; never invoked on MCU
+        self.fc_log_var = nn.Linear(self.flattened_dim, latent_dim)
+
+        # Quantization state
+        self.qat_enabled = False
+        self.register_buffer('latent_scale', torch.tensor(1.0))
+        self.register_buffer('latent_zero_point', torch.tensor(0.0))
+
+        if bottleneck_bits == 8:
+            self.qmin, self.qmax = -128, 127
+        elif bottleneck_bits == 16:
+            self.qmin, self.qmax = -32768, 32767
+        else:
+            raise ValueError(f"Unsupported bottleneck_bits: {bottleneck_bits}. Choose 8 or 16.")
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Extract spatial feature map hierarchy."""
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        return torch.flatten(x, start_dim=1)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Full stochastic forward pass (server-side training only)."""
+        feat = self.forward_features(x)
+        mu = self.fc_mu(feat)
+        log_var = self.fc_log_var(feat)
+        return mu, log_var
+
+    def deterministic_encode(self, x: torch.Tensor, quantize: bool = False) -> torch.Tensor:
+        """Deterministic Edge Encoder execution (matches ESP32-S3 firmware).
+
+        Strips out all Gaussian sampling (eps ~ N(0, I)) and bypasses the log_var head entirely.
+        """
+        feat = self.forward_features(x)
+        mu = self.fc_mu(feat)
+        if quantize:
+            # Simulate or apply exact integer quantization grid
+            if self.qat_enabled:
+                mu = FakeQuantizeSTE.apply(mu, self.latent_scale, self.latent_zero_point,
+                                           self.qmin, self.qmax)
+            else:
+                scale = self.latent_scale.item()
+                zp = int(self.latent_zero_point.item())
+                q = torch.clamp(torch.round(mu / scale) + zp, self.qmin, self.qmax)
+                mu = (q - zp) * scale
+        return mu
+
+    def get_quantized_integers(self, x: torch.Tensor) -> Tuple[np.ndarray, float, int]:
+        """Extract exact integer array for MCU telemetry payload."""
+        self.eval()
+        with torch.no_grad():
+            feat = self.forward_features(x)
+            mu = self.fc_mu(feat).cpu().numpy()
+
+        scale = self.latent_scale.item()
+        zp = int(self.latent_zero_point.item())
+        dtype = np.int8 if self.bottleneck_bits == 8 else np.int16
+        q_int = quantize_to_int(mu, scale, zp, dtype=dtype)
+        return q_int, scale, zp
+
+    def calibrate_quantization(self, dataloader, device: torch.device, num_batches: int = 20):
+        """Calibrate latent scale and zero-point parameters across dataset batches."""
+        self.eval()
+        min_vals = []
+        max_vals = []
+        with torch.no_grad():
+            for idx, batch in enumerate(dataloader):
+                if idx >= num_batches:
+                    break
+                if isinstance(batch, (list, tuple)):
+                    x = batch[0]
+                else:
+                    x = batch
+                x = x.to(device)
+                feat = self.forward_features(x)
+                mu = self.fc_mu(feat)
+                min_vals.append(mu.min().item())
+                max_vals.append(mu.max().item())
+
+        overall_min = min(min_vals) if min_vals else -3.0
+        overall_max = max(max_vals) if max_vals else 3.0
+        scale, zp = compute_quantization_params(overall_min, overall_max, self.qmin, self.qmax)
+        self.latent_scale.fill_(scale)
+        self.latent_zero_point.fill_(zp)
+
+
+class Biotelemetry1DDecoder(nn.Module):
+    """Server-side Morphological Reconstruction Decoder.
+
+    Reconstructs the original 1D physiological time-series from the latent vector.
+    Can be fine-tuned directly on discrete quantized latent vectors to compensate for
+    fixed-point rounding drift.
+    """
+
+    def __init__(self, out_channels: int = 1, output_length: int = 256,
+                 latent_dim: int = 16):
+        super().__init__()
+        self.out_channels = out_channels
+        self.output_length = output_length
+        self.latent_dim = latent_dim
+
+        self.initial_length = output_length // 16
+        self.initial_channels = 64
+        self.fc_project = nn.Linear(latent_dim, self.initial_channels * self.initial_length)
+
+        # Transposed Convolutional stages
+        # 16 -> 32 -> 64 -> 128 -> 256
+        self.stage1 = TransposeConv1DBlock(64, 64, kernel_size=5, stride=2, padding=2, output_padding=1)
+        self.stage2 = TransposeConv1DBlock(64, 32, kernel_size=5, stride=2, padding=2, output_padding=1)
+        self.stage3 = TransposeConv1DBlock(32, 16, kernel_size=5, stride=2, padding=2, output_padding=1)
+
+        # Final projection to raw signal amplitude
+        self.final_conv = nn.ConvTranspose1d(
+            16,
+            out_channels,
+            kernel_size=7,
+            stride=2,
+            padding=3,
+            output_padding=1,
+            bias=True
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode latent vector z -> reconstructed waveform."""
+        x = self.fc_project(z)
+        x = x.view(-1, self.initial_channels, self.initial_length)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.final_conv(x)
+        return x
+
+
+class Biotelemetry1DVAE(nn.Module):
+    """Full 1D-VAE system for Project Dolphin Hat."""
+
+    def __init__(self, in_channels: int = 1, signal_length: int = 256,
+                 latent_dim: int = 16, bottleneck_bits: int = 8):
+        super().__init__()
+        self.signal_length = signal_length
+        self.latent_dim = latent_dim
+        self.bottleneck_bits = bottleneck_bits
+
+        self.encoder = Biotelemetry1DEncoder(
+            in_channels=in_channels,
+            input_length=signal_length,
+            latent_dim=latent_dim,
+            bottleneck_bits=bottleneck_bits
+        )
+        self.decoder = Biotelemetry1DDecoder(
+            out_channels=in_channels,
+            output_length=signal_length,
+            latent_dim=latent_dim
+        )
+
+    def reparameterize(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
+        """Gaussian stochastic sampling (training only)."""
+        std = torch.exp(0.5 * log_var)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward(self, x: torch.Tensor, deterministic: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Forward pass.
+
+        If deterministic=True, uses mu directly (no Gaussian noise sampling) to mirror MCU inference.
+        """
+        mu, log_var = self.encoder(x)
+        if deterministic or not self.training:
+            z = mu
+        else:
+            z = self.reparameterize(mu, log_var)
+        recon_x = self.decoder(z)
+        return recon_x, mu, log_var
+
+    def loss_function(self, recon_x: torch.Tensor, x: torch.Tensor,
+                      mu: torch.Tensor, log_var: torch.Tensor,
+                      beta: float = 1.0) -> Dict[str, torch.Tensor]:
+        """Beta-VAE loss with MSE reconstruction + KL divergence."""
+        recon_loss = F.mse_loss(recon_x, x, reduction='mean')
+        # KL divergence: -0.5 * sum(1 + log(sigma^2) - mu^2 - sigma^2)
+        kld_loss = -0.5 * torch.mean(1 + log_var - mu.pow(2) - log_var.exp())
+        total_loss = recon_loss + beta * kld_loss
+        return {
+            'loss': total_loss,
+            'recon_loss': recon_loss,
+            'kld_loss': kld_loss
+        }
+
+    def decode_from_quantized(self, q_int: np.ndarray, scale: float, zero_point: int,
+                              device: Optional[torch.device] = None) -> np.ndarray:
+        """Server-side decoding from received telemetry integer payload."""
+        deq_float = dequantize_from_int(q_int, scale, zero_point)
+        z = torch.from_numpy(deq_float)
+        if device is not None:
+            z = z.to(device)
+        self.decoder.eval()
+        with torch.no_grad():
+            recon = self.decoder(z).cpu().numpy()
+        return recon
+
+    def fine_tune_latent_shift(
+        self,
+        dataloader,
+        epochs: int = 5,
+        lr: float = 1e-4,
+        device: torch.device = torch.device('cpu')
+    ) -> list:
+        """Phase 2: Latent-Shift Fine-Tuning.
+
+        Freezes the integer quantized encoder and trains ONLY the server decoder on
+        discrete quantized latent outputs. This enables the server decoder to learn to
+        undo quantization rounding bias and boundary artifacts.
+        """
+        self.to(device)
+        # 1. Freeze Encoder
+        for param in self.encoder.parameters():
+            param.requires_grad = False
+        self.encoder.eval()
+
+        # 2. Decoder parameters remain trainable
+        for param in self.decoder.parameters():
+            param.requires_grad = True
+        self.decoder.train()
+
+        optimizer = torch.optim.Adam(self.decoder.parameters(), lr=lr)
+        history = []
+
+        scale = self.encoder.latent_scale.item()
+        zp = int(self.encoder.latent_zero_point.item())
+        dtype = np.int8 if self.bottleneck_bits == 8 else np.int16
+
+        for epoch in range(epochs):
+            total_loss = 0.0
+            count = 0
+            for batch in dataloader:
+                x = batch[0] if isinstance(batch, (list, tuple)) else batch
+                x = x.to(device)
+
+                with torch.no_grad():
+                    # Deterministic encoder feature pass
+                    mu = self.encoder.deterministic_encode(x, quantize=False)
+                    # Simulate MCU integer conversion
+                    mu_np = mu.cpu().numpy()
+                    q_int = quantize_to_int(mu_np, scale, zp, dtype=dtype)
+                    deq_np = dequantize_from_int(q_int, scale, zp)
+                    z_deq = torch.from_numpy(deq_np).to(device)
+
+                # Train decoder on dequantized latents
+                optimizer.zero_grad()
+                recon_x = self.decoder(z_deq)
+                loss = F.mse_loss(recon_x, x)
+                loss.backward()
+                optimizer.step()
+
+                total_loss += loss.item() * x.size(0)
+                count += x.size(0)
+
+            avg_loss = total_loss / max(1, count)
+            history.append(avg_loss)
+
+        return history
