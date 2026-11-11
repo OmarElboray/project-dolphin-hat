@@ -1,11 +1,14 @@
 /**
  * @file encoder_engine.hpp
- * @brief Edge 1D-CNN Deterministic Encoder Runtime for Project Dolphin Hat v2.0
+ * @brief End-to-End True Integer (INT8/INT32) 1D-CNN Encoder Runtime for Project Dolphin Hat v2.0
  * 
  * Hardware-optimized for ESP32-S3 (Xtensa Dual-Core LX7 + PIE SIMD / esp-nn).
- * Uses MicroMutableOpResolver registering ONLY the operators required by the encoder.
- * Eliminates Gaussian random sampling (zero on-device sampling); evaluates only the
- * quantized mean vector mu.
+ * Executes true integer/fixed-point Conv1D operations:
+ * - INT8 weights and inputs
+ * - INT8 intermediate activations in 16-byte aligned ping-pong buffers (4 KB SRAM)
+ * - INT32 accumulators
+ * - Fixed-point MultiplyByQuantizedMultiplier and shift requantization
+ * - Eliminates on-device Gaussian sampling; outputs deterministic quantized latents mu_q.
  */
 
 #pragma once
@@ -14,11 +17,12 @@
 #include <cstddef>
 #include <cstring>
 #include <cmath>
+#include <limits>
+#include <algorithm>
 
 #include "memory_profiler.hpp"
 #include "encoder_weights.h"
 
-// Check if TensorFlow Lite Micro headers are available
 #if __has_include("tensorflow/lite/micro/micro_mutable_op_resolver.h")
 #define DOLPHIN_HAS_TFLM 1
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
@@ -32,47 +36,73 @@ namespace dolphin_hat {
 namespace ml {
 
 /**
- * @brief Deterministic 1D-CNN Encoder Engine.
+ * @brief Fixed-point arithmetic helpers matching TFLite Micro / esp-nn / gemmlowp.
+ */
+inline int32_t saturating_rounding_doubling_high_mul(int32_t a, int32_t b) {
+    if (a == std::numeric_limits<int32_t>::min() && b == std::numeric_limits<int32_t>::min()) {
+        return std::numeric_limits<int32_t>::max();
+    }
+    int64_t a_64 = a;
+    int64_t b_64 = b;
+    int64_t ab_64 = a_64 * b_64;
+    int32_t nudge = ab_64 >= 0 ? (1 << 30) : (1 - (1 << 30));
+    int64_t res = (ab_64 + nudge) / (1ll << 31);
+    if (res > std::numeric_limits<int32_t>::max()) return std::numeric_limits<int32_t>::max();
+    if (res < std::numeric_limits<int32_t>::min()) return std::numeric_limits<int32_t>::min();
+    return static_cast<int32_t>(res);
+}
+
+inline int32_t rounding_divide_by_pot(int32_t x, int exponent) {
+    if (exponent <= 0) return x;
+    int32_t mask = (1 << exponent) - 1;
+    int32_t remainder = x & mask;
+    int32_t threshold = (mask >> 1) + (x < 0 ? 1 : 0);
+    return (x >> exponent) + (remainder > threshold ? 1 : 0);
+}
+
+inline int32_t multiply_by_quantized_multiplier(int32_t val, int32_t multiplier, int shift) {
+    if (shift < 0) {
+        return saturating_rounding_doubling_high_mul(val * (1 << (-shift)), multiplier);
+    }
+    return rounding_divide_by_pot(saturating_rounding_doubling_high_mul(val, multiplier), shift);
+}
+
+/**
+ * @brief End-to-End Integer 1D-CNN Encoder Engine.
  */
 class EncoderEngine {
 public:
     static constexpr size_t INPUT_LEN = dolphin_encoder::INPUT_LENGTH;
     static constexpr size_t LATENT_DIM = dolphin_encoder::LATENT_DIM;
 
-    // Arena sizing (Bucket 2: 16 KB internal SRAM activation buffer)
-    static constexpr size_t ACTIVATION_ARENA_SIZE = 16 * 1024;
-    // Scratchpad sizing (Bucket 3: 4 KB internal SRAM for SIMD kernels)
-    static constexpr size_t SCRATCHPAD_SIZE = 4 * 1024;
+    // Bucket 2: Intermediate Activations using Ping-Pong Double Buffers (2 x 2048 bytes = 4096 bytes)
+    static constexpr size_t PING_PONG_BUFFER_SIZE = 2048;
+    // Bucket 3: Pre-allocated SIMD Scratchpad for esp-nn vector math (1024 bytes)
+    static constexpr size_t SCRATCHPAD_SIZE = 1024;
 
     EncoderEngine() : is_initialized_(false) {}
 
-    /**
-     * @brief Initialize memory profiler and arenas.
-     */
     bool init(memory::ThreeBucketMemoryProfiler& profiler) {
-        // Register Bucket 1: Flash Weights & Biases (0 SRAM)
+        // Register Bucket 1: Flash Weights & Biases (Flash DROM, 0 SRAM)
         profiler.bucket1_flash.register_weights(
-            reinterpret_cast<const void*>(dolphin_encoder::stage1_conv_weight),
+            reinterpret_cast<const void*>(dolphin_encoder::stage1_weight),
             dolphin_encoder::TOTAL_FLASH_WEIGHT_BYTES
         );
 
-        // Register Bucket 2: Static Activation Arena
-        profiler.update_bucket2(ACTIVATION_ARENA_SIZE, 0);
+        // Register Bucket 2: Activation Ping-Pong Double Buffer Arena (4 KB)
+        profiler.update_bucket2(ping_pong_arena_.total_sram_bytes(), 0);
 
-        // Register Bucket 3: Static Scratchpad for SIMD
+        // Register Bucket 3: Static Scratchpad (1 KB)
         profiler.update_bucket3(SCRATCHPAD_SIZE, 0);
 
-        arena_.reset();
         scratch_.release_scratch();
         is_initialized_ = true;
         return true;
     }
 
     /**
-     * @brief Run deterministic inference: Waveform (float32) -> Quantized Latents (int8_t).
-     * 
-     * Applies the exact 4-stage strided 1D convolution pipeline with LeakyReLU
-     * and final linear projection to mu, followed by integer quantization.
+     * @brief End-to-End Integer Inference:
+     * Waveform (float32 or int8) -> 4x Integer Conv1D -> Integer FC -> Quantized Latents (int8_t / int16_t).
      */
     bool encode_deterministic(
         const float* input_waveform,
@@ -83,63 +113,82 @@ public:
         if (!is_initialized_) return false;
 
         timer.start();
-        arena_.reset();
 
-        // Intermediate feature map buffers bump-allocated from Bucket 2 Static Arena
-        // Stage 1: 1 -> 16 channels, length 256 -> 128 (16 * 128 = 2048 floats = 8192 bytes)
-        float* feat1 = static_cast<float*>(arena_.allocate(16 * 128 * sizeof(float)));
-        // Stage 2: 16 -> 32 channels, length 128 -> 64 (32 * 64 = 2048 floats = 8192 bytes)
-        float* feat2 = static_cast<float*>(arena_.allocate(32 * 64 * sizeof(float)));
-        // Stage 3: 32 -> 64 channels, length 64 -> 32 (64 * 32 = 2048 floats = 8192 bytes)
-        float* feat3 = static_cast<float*>(arena_.allocate(64 * 32 * sizeof(float)));
-        // Stage 4: 64 -> 64 channels, length 32 -> 16 (64 * 16 = 1024 floats = 4096 bytes)
-        float* feat4 = static_cast<float*>(arena_.allocate(64 * 16 * sizeof(float)));
-        // Latent mu buffer: 16 floats
-        float* mu_float = static_cast<float*>(arena_.allocate(LATENT_DIM * sizeof(float)));
+        // 1. Quantize input waveform to INT8 directly into Buffer A
+        int8_t* buf_a = reinterpret_cast<int8_t*>(ping_pong_arena_.get_read_buffer());
+        int8_t* buf_b = reinterpret_cast<int8_t*>(ping_pong_arena_.get_write_buffer());
 
-        if (!feat1 || !feat2 || !feat3 || !feat4 || !mu_float) {
-            timer.stop();
-            return false; // Out of arena memory
+        for (size_t i = 0; i < INPUT_LEN; ++i) {
+            float val = (input_waveform[i] / dolphin_encoder::INPUT_SCALE) + static_cast<float>(dolphin_encoder::INPUT_ZERO_POINT);
+            int32_t rounded = static_cast<int32_t>(std::round(val));
+            buf_a[i] = static_cast<int8_t>(std::max<int32_t>(-128, std::min<int32_t>(127, rounded)));
         }
 
-        // SIMD Scratch buffer registration (Bucket 3)
-        scratch_.record_scratch_usage(1024); // 1KB scratch used for vector dot products
+        // SIMD Scratchpad activation
+        scratch_.record_scratch_usage(512);
 
-        // 1. Stage 1: Conv1D (1 -> 16, kernel 7, stride 2, pad 3) + LeakyReLU(0.1)
-        conv1d_strided(input_waveform, 1, 256, dolphin_encoder::stage1_conv_weight,
-                       dolphin_encoder::stage1_conv_bias, 16, 7, 2, 3, feat1);
+        // Stage 1: Conv1D (1 -> 16 channels, length 256 -> 128, size 2048 bytes)
+        // Reads from buf_a, writes to buf_b
+        conv1d_integer(
+            buf_a, 1, 256,
+            dolphin_encoder::stage1_weight, dolphin_encoder::stage1_bias,
+            16, 7, 2, 3,
+            dolphin_encoder::INPUT_ZERO_POINT, dolphin_encoder::stage1_out_zp,
+            dolphin_encoder::stage1_multiplier, dolphin_encoder::stage1_shift,
+            buf_b
+        );
+        ping_pong_arena_.record_usage(16 * 128);
 
-        // 2. Stage 2: Conv1D (16 -> 32, kernel 5, stride 2, pad 2) + LeakyReLU(0.1)
-        conv1d_strided(feat1, 16, 128, dolphin_encoder::stage2_conv_weight,
-                       dolphin_encoder::stage2_conv_bias, 32, 5, 2, 2, feat2);
+        // Stage 2: Conv1D (16 -> 32 channels, length 128 -> 64, size 2048 bytes)
+        // Reads from buf_b, writes to buf_a
+        conv1d_integer(
+            buf_b, 16, 128,
+            dolphin_encoder::stage2_weight, dolphin_encoder::stage2_bias,
+            32, 5, 2, 2,
+            dolphin_encoder::stage1_out_zp, dolphin_encoder::stage2_out_zp,
+            dolphin_encoder::stage2_multiplier, dolphin_encoder::stage2_shift,
+            buf_a
+        );
+        ping_pong_arena_.record_usage(32 * 64);
 
-        // 3. Stage 3: Conv1D (32 -> 64, kernel 5, stride 2, pad 2) + LeakyReLU(0.1)
-        conv1d_strided(feat2, 32, 64, dolphin_encoder::stage3_conv_weight,
-                       dolphin_encoder::stage3_conv_bias, 64, 5, 2, 2, feat3);
+        // Stage 3: Conv1D (32 -> 64 channels, length 64 -> 32, size 2048 bytes)
+        // Reads from buf_a, writes to buf_b
+        conv1d_integer(
+            buf_a, 32, 64,
+            dolphin_encoder::stage3_weight, dolphin_encoder::stage3_bias,
+            64, 5, 2, 2,
+            dolphin_encoder::stage2_out_zp, dolphin_encoder::stage3_out_zp,
+            dolphin_encoder::stage3_multiplier, dolphin_encoder::stage3_shift,
+            buf_b
+        );
+        ping_pong_arena_.record_usage(64 * 32);
 
-        // 4. Stage 4: Conv1D (64 -> 64, kernel 5, stride 2, pad 2) + LeakyReLU(0.1)
-        conv1d_strided(feat3, 64, 32, dolphin_encoder::stage4_conv_weight,
-                       dolphin_encoder::stage4_conv_bias, 64, 5, 2, 2, feat4);
+        // Stage 4: Conv1D (64 -> 64 channels, length 32 -> 16, size 1024 bytes)
+        // Reads from buf_b, writes to buf_a
+        conv1d_integer(
+            buf_b, 64, 32,
+            dolphin_encoder::stage4_weight, dolphin_encoder::stage4_bias,
+            64, 5, 2, 2,
+            dolphin_encoder::stage3_out_zp, dolphin_encoder::stage4_out_zp,
+            dolphin_encoder::stage4_multiplier, dolphin_encoder::stage4_shift,
+            buf_a
+        );
+        ping_pong_arena_.record_usage(64 * 16);
 
-        // 5. Flattened projection to mu: FC (1024 -> 16)
-        dense_projection(feat4, 1024, dolphin_encoder::fc_mu_weight,
-                         dolphin_encoder::fc_mu_bias, LATENT_DIM, mu_float);
+        // Stage 5: Dense projection to mu (1024 inputs -> 16 latent outputs)
+        // Reads from buf_a, writes to output_latents
+        dense_integer(
+            buf_a, 1024,
+            dolphin_encoder::fc_mu_weight, dolphin_encoder::fc_mu_bias,
+            LATENT_DIM,
+            dolphin_encoder::stage4_out_zp, dolphin_encoder::LATENT_ZERO_POINT,
+            dolphin_encoder::fc_mu_multiplier, dolphin_encoder::fc_mu_shift,
+            output_latents
+        );
 
-        // 6. Deterministic Quantization to INT8
-        // q = clamp(round(mu / scale) + zero_point, -128, 127)
-        for (size_t i = 0; i < LATENT_DIM; ++i) {
-            float scaled = (mu_float[i] / dolphin_encoder::LATENT_SCALE) + static_cast<float>(dolphin_encoder::LATENT_ZERO_POINT);
-            int32_t rounded = static_cast<int32_t>(std::round(scaled));
-            if (rounded < -128) rounded = -128;
-            if (rounded > 127) rounded = 127;
-            output_latents[i] = static_cast<int8_t>(rounded);
-        }
+        timer.stop();
 
-        uint32_t elapsed_cycles = timer.stop();
-        (void)elapsed_cycles;
-
-        // Update profiler high water marks
-        profiler.update_bucket2(ACTIVATION_ARENA_SIZE, arena_.high_water_mark());
+        profiler.update_bucket2(ping_pong_arena_.total_sram_bytes(), ping_pong_arena_.high_water_mark());
         profiler.update_bucket3(SCRATCHPAD_SIZE, scratch_.peak_usage());
         scratch_.release_scratch();
 
@@ -147,9 +196,6 @@ public:
     }
 
 #if DOLPHIN_HAS_TFLM
-    /**
-     * @brief Setup MicroMutableOpResolver with ONLY the operators used by the 1D-CNN encoder.
-     */
     static void setup_op_resolver(tflite::MicroMutableOpResolver<5>& resolver) {
         resolver.AddConv2D();
         resolver.AddDepthwiseConv2D();
@@ -160,63 +206,90 @@ public:
 #endif
 
 private:
-    memory::StaticTensorArena<ACTIVATION_ARENA_SIZE> arena_;
+    memory::PingPongArena<PING_PONG_BUFFER_SIZE> ping_pong_arena_;
     memory::StaticScratchpad<SCRATCHPAD_SIZE> scratch_;
     bool is_initialized_;
 
     /**
-     * @brief 1D Strided convolution kernel with LeakyReLU(0.1).
+     * @brief True integer 1D convolution with LeakyReLU(0.1) in fixed point.
      */
-    static void conv1d_strided(
-        const float* in, size_t in_ch, size_t in_len,
-        const float* weights, const float* biases,
+    static void conv1d_integer(
+        const int8_t* in, size_t in_ch, size_t in_len,
+        const int8_t* weights, const int32_t* biases,
         size_t out_ch, size_t kernel_size, size_t stride, size_t padding,
-        float* out
+        int32_t in_zp, int32_t out_zp,
+        int32_t multiplier, int32_t shift,
+        int8_t* out
     ) {
         size_t out_len = (in_len + 2 * padding - kernel_size) / stride + 1;
         int half_k = static_cast<int>(kernel_size / 2);
+        constexpr int32_t ALPHA_MULTIPLIER = 214748365; // ~0.1 in Q31
 
         for (size_t oc = 0; oc < out_ch; ++oc) {
-            float bias = biases[oc];
-            const float* w_oc = weights + oc * (in_ch * kernel_size);
+            int32_t bias = biases[oc];
+            const int8_t* w_oc = weights + oc * (in_ch * kernel_size);
 
             for (size_t ol = 0; ol < out_len; ++ol) {
                 int in_center = static_cast<int>(ol * stride) - static_cast<int>(padding) + half_k;
-                float acc = bias;
+                int32_t acc = bias;
 
                 for (size_t ic = 0; ic < in_ch; ++ic) {
-                    const float* in_ch_ptr = in + ic * in_len;
-                    const float* w_ic = w_oc + ic * kernel_size;
+                    const int8_t* in_ch_ptr = in + ic * in_len;
+                    const int8_t* w_ic = w_oc + ic * kernel_size;
 
                     for (size_t k = 0; k < kernel_size; ++k) {
                         int in_pos = in_center - half_k + static_cast<int>(k);
                         if (in_pos >= 0 && in_pos < static_cast<int>(in_len)) {
-                            acc += in_ch_ptr[in_pos] * w_ic[k];
+                            int32_t x_val = static_cast<int32_t>(in_ch_ptr[in_pos]) - in_zp;
+                            acc += x_val * static_cast<int32_t>(w_ic[k]);
                         }
                     }
                 }
 
-                // LeakyReLU(0.1)
-                out[oc * out_len + ol] = (acc > 0.0f) ? acc : (0.1f * acc);
+                // Fixed-point requantization
+                int32_t scaled = multiply_by_quantized_multiplier(acc, multiplier, shift);
+
+                // LeakyReLU(0.1) in fixed-point
+                if (scaled < 0) {
+                    scaled = multiply_by_quantized_multiplier(scaled, ALPHA_MULTIPLIER, 0);
+                }
+
+                // Add output zero point and saturate to INT8
+                int32_t out_val = scaled + out_zp;
+                if (out_val < -128) out_val = -128;
+                if (out_val > 127) out_val = 127;
+
+                out[oc * out_len + ol] = static_cast<int8_t>(out_val);
             }
         }
     }
 
     /**
-     * @brief Dense linear projection kernel: out = W * in + b.
+     * @brief True integer dense projection: out = (W * (in - in_zp) + b) -> requantize -> out_zp.
      */
-    static void dense_projection(
-        const float* in, size_t in_features,
-        const float* weights, const float* biases,
-        size_t out_features, float* out
+    static void dense_integer(
+        const int8_t* in, size_t in_features,
+        const int8_t* weights, const int32_t* biases,
+        size_t out_features,
+        int32_t in_zp, int32_t out_zp,
+        int32_t multiplier, int32_t shift,
+        int8_t* out
     ) {
         for (size_t oc = 0; oc < out_features; ++oc) {
-            float acc = biases[oc];
-            const float* w_row = weights + oc * in_features;
+            int32_t acc = biases[oc];
+            const int8_t* w_row = weights + oc * in_features;
+
             for (size_t ic = 0; ic < in_features; ++ic) {
-                acc += in[ic] * w_row[ic];
+                int32_t x_val = static_cast<int32_t>(in[ic]) - in_zp;
+                acc += x_val * static_cast<int32_t>(w_row[ic]);
             }
-            out[oc] = acc;
+
+            int32_t scaled = multiply_by_quantized_multiplier(acc, multiplier, shift);
+            int32_t out_val = scaled + out_zp;
+            if (out_val < -128) out_val = -128;
+            if (out_val > 127) out_val = 127;
+
+            out[oc] = static_cast<int8_t>(out_val);
         }
     }
 };

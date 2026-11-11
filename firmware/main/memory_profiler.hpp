@@ -20,11 +20,15 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_cpu.h"
+#include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#define DOLPHIN_FLASH_RODATA const alignas(16) DRAM_ATTR
+#include <cassert>
+// In ESP-IDF, const alignas(16) data without DRAM_ATTR resides directly in Flash DROM (.rodata)
+#define DOLPHIN_FLASH_RODATA const alignas(16)
 #else
 #include <chrono>
+#include <cassert>
 #define DOLPHIN_FLASH_RODATA const alignas(16)
 #endif
 
@@ -38,14 +42,13 @@ class FlashValidator {
 public:
     /**
      * @brief Checks if an address resides within the ESP32-S3 Flash mapped DROM/IROM space.
-     * Flash memory mapped range on ESP32-S3 is typically 0x3C000000 - 0x3DFFFFFF.
+     * On ESP-IDF, uses esp_ptr_in_drom() to guarantee 0 bytes internal SRAM consumption.
      */
     static inline bool is_in_flash_address_space(const void* ptr) {
 #if defined(ESP_PLATFORM)
-        uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        return (addr >= 0x3C000000 && addr < 0x3E000000);
+        return esp_ptr_in_drom(ptr);
 #else
-        // Host simulation: always return true for read-only constant pointers
+        // Host simulation: always true for valid non-null read-only pointers
         return ptr != nullptr;
 #endif
     }
@@ -65,6 +68,10 @@ struct Bucket1_FlashWeights {
         base_address = ptr;
         weight_bytes = size;
         verified_flash_resident = FlashValidator::is_in_flash_address_space(ptr);
+#if defined(ESP_PLATFORM)
+        // Hard assertion: weights MUST reside in Flash DROM (.rodata) to satisfy Harvard Edge-ML Bucket 1
+        assert(verified_flash_resident && "Bucket 1 Violation: Model weights must reside in Flash DROM (rodata)!");
+#endif
     }
 };
 
