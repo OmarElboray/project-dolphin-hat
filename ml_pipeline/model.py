@@ -298,15 +298,28 @@ class Biotelemetry1DVAE(nn.Module):
     def fine_tune_latent_shift(
         self,
         dataloader,
-        epochs: int = 5,
-        lr: float = 1e-4,
+        epochs: int = 6,
+        lr: float = 3e-4,
+        lambda_deriv: float = 0.25,
+        mode: str = 'int8',
         device: torch.device = torch.device('cpu')
     ) -> list:
-        """Phase 2: Latent-Shift Fine-Tuning.
+        """Phase 2: Latent-Shift Fine-Tuning with Derivative-Weighted Morphological Loss.
 
-        Freezes the integer quantized encoder and trains ONLY the server decoder on
-        discrete quantized latent outputs. This enables the server decoder to learn to
-        undo quantization rounding bias and boundary artifacts.
+        Freezes the encoder and trains ONLY the server decoder on deterministic/quantized
+        latent outputs using:
+            Loss = MSE(x, x_hat) + lambda_deriv * MSE(Delta x, Delta x_hat)
+        where Delta x = x[t] - x[t-1].
+        This forces the reconstructed waveform to accurately track steep physiological
+        slopes (R-peaks, systolic upstrokes), eliminating peak blunting and duration error.
+
+        Args:
+            dataloader: Training set DataLoader.
+            epochs: Number of fine-tuning epochs.
+            lr: Learning rate for decoder optimizer.
+            lambda_deriv: Weighting factor for first-order temporal derivative loss.
+            mode: 'int8', 'int16', or 'float32' (for unquantized deterministic baseline).
+            device: Compute device.
         """
         self.to(device)
         # 1. Freeze Encoder
@@ -319,39 +332,59 @@ class Biotelemetry1DVAE(nn.Module):
             param.requires_grad = True
         self.decoder.train()
 
-        optimizer = torch.optim.Adam(self.decoder.parameters(), lr=lr)
+        optimizer = torch.optim.Adam(self.decoder.parameters(), lr=lr, weight_decay=1e-5)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
         history = []
 
         scale = self.encoder.latent_scale.item()
         zp = int(self.encoder.latent_zero_point.item())
-        dtype = np.int8 if self.bottleneck_bits == 8 else np.int16
+        dtype = np.int8 if mode == 'int8' else np.int16
 
         for epoch in range(epochs):
             total_loss = 0.0
+            total_mse = 0.0
+            total_deriv = 0.0
             count = 0
+
             for batch in dataloader:
                 x = batch[0] if isinstance(batch, (list, tuple)) else batch
                 x = x.to(device)
 
                 with torch.no_grad():
-                    # Deterministic encoder feature pass
                     mu = self.encoder.deterministic_encode(x, quantize=False)
-                    # Simulate MCU integer conversion
-                    mu_np = mu.cpu().numpy()
-                    q_int = quantize_to_int(mu_np, scale, zp, dtype=dtype)
-                    deq_np = dequantize_from_int(q_int, scale, zp)
-                    z_deq = torch.from_numpy(deq_np).to(device)
+                    if mode == 'float32':
+                        z_in = mu
+                    else:
+                        # Simulate MCU integer quantization grid
+                        mu_np = mu.cpu().numpy()
+                        q_int = quantize_to_int(mu_np, scale, zp, dtype=dtype)
+                        deq_np = dequantize_from_int(q_int, scale, zp)
+                        z_in = torch.from_numpy(deq_np).to(device)
 
-                # Train decoder on dequantized latents
+                # Reconstruct
                 optimizer.zero_grad()
-                recon_x = self.decoder(z_deq)
-                loss = F.mse_loss(recon_x, x)
+                recon_x = self.decoder(z_in)
+
+                # 1. Standard Pointwise MSE Loss
+                loss_mse = F.mse_loss(recon_x, x)
+
+                # 2. First-Derivative (Slope) Morphological Loss: Delta x_t = x_t - x_{t-1}
+                diff_recon = recon_x[:, :, 1:] - recon_x[:, :, :-1]
+                diff_target = x[:, :, 1:] - x[:, :, :-1]
+                loss_deriv = F.mse_loss(diff_recon, diff_target)
+
+                # Composite loss
+                loss = loss_mse + lambda_deriv * loss_deriv
                 loss.backward()
                 optimizer.step()
 
-                total_loss += loss.item() * x.size(0)
-                count += x.size(0)
+                b_sz = x.size(0)
+                total_loss += loss.item() * b_sz
+                total_mse += loss_mse.item() * b_sz
+                total_deriv += loss_deriv.item() * b_sz
+                count += b_sz
 
+            scheduler.step()
             avg_loss = total_loss / max(1, count)
             history.append(avg_loss)
 
