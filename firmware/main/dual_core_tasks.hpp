@@ -165,7 +165,7 @@ public:
                         bool assembled = s_rtc_ring_buffer.assemble_superframe(DEFAULT_TAG_ID, super_frame);
                         if (assembled) {
                             bool crc_valid = telemetry::TelemetryPacker::verify_superframe(super_frame);
-                            ESP_LOGI("Core0", "=== SURFACED BURST TX: Assembled 176-byte SuperFrame (CRC: %s) ===",
+                            ESP_LOGI("Core0", "=== SURFACED BURST TX: Assembled 196-byte SuperFrame (CRC: %s) ===",
                                      crc_valid ? "VALID" : "CORRUPT");
                             ESP_LOGI("Core0", "  * Base Time: %lu, Depth: %.1fm, Bitmask: 0x%02X, Windows: %u",
                                      super_frame.header.base_timestamp_sec,

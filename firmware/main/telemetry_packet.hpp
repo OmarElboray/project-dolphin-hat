@@ -83,8 +83,8 @@ struct SuperHeader {
 };
 
 /**
- * @brief Batched Satellite SuperFrame (176 bytes total).
- * Structure: 14 bytes header + 160 bytes payload (10 windows x 16 latents) + 2 bytes CRC-16.
+ * @brief Batched Satellite SuperFrame (196 bytes total).
+ * Structure: 14 bytes header + 20 bytes relative time offsets + 160 bytes payload + 2 bytes CRC-16.
  * Fits within single Iridium 9603 SBD message limit (340 bytes) and LoRaWAN MTU.
  */
 struct DolphinSuperFrame {
@@ -93,10 +93,11 @@ struct DolphinSuperFrame {
     static constexpr size_t PAYLOAD_BYTES = WINDOW_COUNT * LATENT_DIM; // 160 bytes
 
     SuperHeader header;
-    int8_t payload[PAYLOAD_BYTES];
+    uint16_t window_offsets_sec[WINDOW_COUNT]; // Relative timestamp within dive (0 - 600s)
+    int8_t   payload[PAYLOAD_BYTES];
     uint16_t crc16;
 
-    static constexpr size_t TOTAL_SIZE = sizeof(SuperHeader) + PAYLOAD_BYTES + sizeof(uint16_t); // 176 bytes
+    static constexpr size_t TOTAL_SIZE = sizeof(SuperHeader) + sizeof(window_offsets_sec) + PAYLOAD_BYTES + sizeof(uint16_t); // 196 bytes
 };
 
 #pragma pack(pop)
@@ -112,7 +113,7 @@ inline uint16_t compute_crc16(const uint8_t* data, size_t length) {
             if (crc & 0x8000) {
                 crc = (crc << 1) ^ 0x1021;
             } else {
-                crc = (crc << 1) ^ 0x1021; // standard polynomial
+                crc = (crc << 1) ^ 0x1021;
             }
         }
     }
@@ -120,82 +121,147 @@ inline uint16_t compute_crc16(const uint8_t* data, size_t length) {
 }
 
 /**
- * @brief Multi-window ring buffer stored in ESP32-S3 RTC Fast/Slow memory.
- * Preserves compressed latent windows across Deep Sleep cycles.
+ * @brief Priority-Triage Multi-Window Buffer for 10-Minute Dives.
+ * Solves the naive ring-buffer overwrite trap:
+ * Partitions 10 SuperFrame slots into:
+ * - 5 Priority Anomaly Slots (lock in FLAG_ANOMALY, severe FLAG_BRADYCARDIA, or peak depth events).
+ * - 5 Periodic Dive-Phase Slots (sample descent, bottom phase, ascent, and pre-surfacing).
+ * Retained in RTC Fast Memory across Deep Sleep via DOLPHIN_RTC_DATA.
  */
-template <size_t MaxWindows = 10>
-class DolphinRtcRingBuffer {
+class DolphinPriorityDiveBuffer {
 public:
-    struct WindowEntry {
-        uint32_t timestamp_sec;
-        uint16_t depth_dm;
-        uint8_t  status_flags;
-        int8_t   latents[16];
+    static constexpr size_t TOTAL_SLOTS = 10;
+    static constexpr size_t PRIORITY_SLOTS = 5;
+    static constexpr size_t PERIODIC_SLOTS = 5;
+
+    struct SlotEntry {
+        uint16_t offset_sec;   // Seconds from dive start (0 - 600s)
+        uint16_t depth_dm;     // Depth in decimeters
+        uint8_t  status_flags; // StatusFlags bitmask
+        int8_t   latents[16];  // Quantized INT8 latent representation
+        bool     is_occupied;
+        bool     is_priority;
     };
 
-    DolphinRtcRingBuffer() : head_(0), count_(0) {}
+    DolphinPriorityDiveBuffer() : dive_start_sec_(0), max_depth_dm_(0) {
+        clear();
+    }
 
-    bool push(uint32_t timestamp, uint16_t depth_dm, uint8_t status_flags, const int8_t* latents) {
-        size_t idx = (head_ + count_) % MaxWindows;
-        buffer_[idx].timestamp_sec = timestamp;
-        buffer_[idx].depth_dm = depth_dm;
-        buffer_[idx].status_flags = status_flags;
-        std::memcpy(buffer_[idx].latents, latents, 16);
+    void start_new_dive(uint32_t start_sec) {
+        dive_start_sec_ = start_sec;
+        max_depth_dm_ = 0;
+        clear();
+    }
 
-        if (count_ < MaxWindows) {
-            count_++;
-        } else {
-            // Overwrite oldest window
-            head_ = (head_ + 1) % MaxWindows;
+    bool push(uint32_t timestamp_sec, uint16_t depth_dm, uint8_t status_flags, const int8_t* latents) {
+        uint16_t offset_sec = (timestamp_sec >= dive_start_sec_) ? 
+            static_cast<uint16_t>(timestamp_sec - dive_start_sec_) : 0;
+
+        if (depth_dm > max_depth_dm_) {
+            max_depth_dm_ = depth_dm;
         }
+
+        // Priority trigger: Anomaly (PVC/Hypoxia), Bradycardia, or extreme dive depth
+        bool is_anomaly = (status_flags & (FLAG_ANOMALY | FLAG_BRADYCARDIA)) != 0;
+
+        if (is_anomaly) {
+            // Find free priority slot (0..4)
+            int target_slot = -1;
+            for (size_t i = 0; i < PRIORITY_SLOTS; ++i) {
+                if (!slots_[i].is_occupied) {
+                    target_slot = static_cast<int>(i);
+                    break;
+                }
+            }
+
+            // If all 5 priority slots full, replace earliest non-anomaly or oldest
+            if (target_slot == -1) {
+                target_slot = 0;
+                for (size_t i = 1; i < PRIORITY_SLOTS; ++i) {
+                    if (slots_[i].offset_sec < slots_[target_slot].offset_sec) {
+                        target_slot = static_cast<int>(i);
+                    }
+                }
+            }
+
+            fill_slot(target_slot, offset_sec, depth_dm, status_flags, latents, true);
+        } else {
+            // Periodic slot (5..9): Subsample across typical 600s dive:
+            // 0-120s (slot 5), 120-240s (slot 6), 240-360s (slot 7), 360-480s (slot 8), 480-600s+ (slot 9)
+            size_t phase_idx = std::min<size_t>(PERIODIC_SLOTS - 1, offset_sec / 120);
+            size_t periodic_slot = PRIORITY_SLOTS + phase_idx;
+
+            fill_slot(periodic_slot, offset_sec, depth_dm, status_flags, latents, false);
+        }
+
         return true;
     }
 
-    size_t count() const { return count_; }
-    bool is_full() const { return count_ == MaxWindows; }
+    size_t count() const {
+        size_t c = 0;
+        for (size_t i = 0; i < TOTAL_SLOTS; ++i) {
+            if (slots_[i].is_occupied) c++;
+        }
+        return c;
+    }
 
-    /**
-     * @brief Assembles full 176-byte DolphinSuperFrame and clears ring buffer.
-     */
+    const SlotEntry& get_slot(size_t idx) const {
+        return slots_[idx];
+    }
+
     bool assemble_superframe(uint16_t tag_id, DolphinSuperFrame& frame) {
-        if (count_ < MaxWindows) return false;
-
         frame.header.magic = 0xD0;
         frame.header.version = 0x02;
         frame.header.tag_id = tag_id;
-        frame.header.base_timestamp_sec = buffer_[head_].timestamp_sec;
-        frame.header.depth_dm = buffer_[(head_ + count_ - 1) % MaxWindows].depth_dm; // latest depth
-        frame.header.window_count = static_cast<uint8_t>(MaxWindows);
+        frame.header.base_timestamp_sec = dive_start_sec_;
+        frame.header.depth_dm = max_depth_dm_;
+        frame.header.window_count = TOTAL_SLOTS;
         frame.header.window_interval_ms = 1000;
 
         uint8_t cum_status = FLAG_OK;
-        for (size_t i = 0; i < MaxWindows; ++i) {
-            size_t src_idx = (head_ + i) % MaxWindows;
-            cum_status |= buffer_[src_idx].status_flags;
-            std::memcpy(&frame.payload[i * 16], buffer_[src_idx].latents, 16);
+        for (size_t i = 0; i < TOTAL_SLOTS; ++i) {
+            frame.window_offsets_sec[i] = slots_[i].offset_sec;
+            cum_status |= slots_[i].status_flags;
+            std::memcpy(&frame.payload[i * 16], slots_[i].latents, 16);
         }
         frame.header.status_bitmask = cum_status;
 
-        // Compute CRC-16 over SuperHeader + Payload
-        size_t crc_len = sizeof(SuperHeader) + DolphinSuperFrame::PAYLOAD_BYTES;
-        frame.crc16 = compute_crc16(reinterpret_cast<const uint8_t*>(&frame), crc_len);
+        // Compute CRC-16 over SuperHeader + TimeOffsets + Payload
+        size_t crc_data_len = sizeof(SuperHeader) + sizeof(frame.window_offsets_sec) + DolphinSuperFrame::PAYLOAD_BYTES;
+        frame.crc16 = compute_crc16(reinterpret_cast<const uint8_t*>(&frame), crc_data_len);
 
-        // Reset buffer after flush
-        head_ = 0;
-        count_ = 0;
         return true;
     }
 
     void clear() {
-        head_ = 0;
-        count_ = 0;
+        for (size_t i = 0; i < TOTAL_SLOTS; ++i) {
+            slots_[i].offset_sec = 0;
+            slots_[i].depth_dm = 0;
+            slots_[i].status_flags = 0;
+            std::memset(slots_[i].latents, 0, 16);
+            slots_[i].is_occupied = false;
+            slots_[i].is_priority = false;
+        }
     }
 
 private:
-    WindowEntry buffer_[MaxWindows];
-    size_t head_;
-    size_t count_;
+    SlotEntry slots_[TOTAL_SLOTS];
+    uint32_t dive_start_sec_;
+    uint16_t max_depth_dm_;
+
+    void fill_slot(size_t idx, uint16_t offset_sec, uint16_t depth_dm, uint8_t status_flags, const int8_t* latents, bool priority) {
+        slots_[idx].offset_sec = offset_sec;
+        slots_[idx].depth_dm = depth_dm;
+        slots_[idx].status_flags = status_flags;
+        std::memcpy(slots_[idx].latents, latents, 16);
+        slots_[idx].is_occupied = true;
+        slots_[idx].is_priority = priority;
+    }
 };
+
+// Backwards-compatible alias for existing code
+template <size_t MaxWindows = 10>
+class DolphinRtcRingBuffer : public DolphinPriorityDiveBuffer {};
 
 /**
  * @brief Tag Dive-Surface Operating State Machine.
@@ -305,7 +371,7 @@ public:
         if (frame.header.version != PROTOCOL_VERSION) return false;
         if (frame.header.window_count != DolphinSuperFrame::WINDOW_COUNT) return false;
 
-        size_t crc_len = sizeof(SuperHeader) + DolphinSuperFrame::PAYLOAD_BYTES;
+        size_t crc_len = sizeof(SuperHeader) + sizeof(frame.window_offsets_sec) + DolphinSuperFrame::PAYLOAD_BYTES;
         uint16_t calculated = compute_crc16(reinterpret_cast<const uint8_t*>(&frame), crc_len);
         return (calculated == frame.crc16);
     }

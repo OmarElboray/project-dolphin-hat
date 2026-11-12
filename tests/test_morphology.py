@@ -17,6 +17,12 @@ from ml_pipeline.dataset import (
     generate_anomaly_ecg,
     add_marine_biotelemetry_artifacts
 )
+from ml_pipeline.telemetry import (
+    DolphinPriorityDiveBuffer,
+    FLAG_OK,
+    FLAG_ANOMALY,
+    FLAG_BRADYCARDIA
+)
 
 
 class TestMorphologicalEvaluation(unittest.TestCase):
@@ -93,6 +99,112 @@ class TestMorphologicalEvaluation(unittest.TestCase):
         self.assertIn('mean', summary['prd_percent'])
         self.assertIn('std', summary['prd_percent'])
         self.assertGreater(summary['prd_percent']['mean'], 0.0)
+
+    def test_priority_dive_triage_buffer_pvc_survival(self):
+        """Verify that an ectopic PVC at t=180s survives to t=600s in the 10-minute dive buffer.
+
+        In a naive ring buffer of capacity 10, an anomaly occurring at t=180s would be
+        overwritten at t=190s and completely lost by t=600s.
+        With DolphinPriorityDiveBuffer, the PVC locks into a Priority slot (0..4) and
+        persists through the entire 600s dive alongside periodic phase samples.
+        """
+        buffer = DolphinPriorityDiveBuffer()
+        dive_start = 1700000000
+        buffer.start_new_dive(dive_start)
+
+        pvc_latents = np.array([12, -45, 88, -100, 23, 5, -8, 64, 33, -17, 72, -90, 11, 4, -2, 50], dtype=np.int8)
+
+        # Simulate 10-minute dive (600 seconds)
+        for t in range(601):
+            cur_time = dive_start + t
+            depth_dm = int(min(t, 600 - t) * 0.5 * 10) # 0 to 150m (1500 dm)
+
+            if t == 180:
+                # Ectopic PVC occurs at t=180s
+                buffer.push(cur_time, depth_dm, FLAG_ANOMALY, pvc_latents)
+            else:
+                # Normal sinus rhythm background
+                norm_latents = np.full(16, fill_value=(t % 10), dtype=np.int8)
+                buffer.push(cur_time, depth_dm, FLAG_OK, norm_latents)
+
+        # Verify state at surfacing (t=600s)
+        # 1. Search priority slots for the t=180s event
+        pvc_found = False
+        pvc_slot_idx = -1
+        for idx in range(buffer.PRIORITY_SLOTS):
+            slot = buffer.slots[idx]
+            if slot.is_occupied and slot.offset_sec == 180 and (slot.status_flags & FLAG_ANOMALY):
+                pvc_found = True
+                pvc_slot_idx = idx
+                np.testing.assert_array_equal(slot.latents, pvc_latents)
+                break
+
+        self.assertTrue(pvc_found, "Ectopic PVC at t=180s was erroneously overwritten before surfacing at t=600s!")
+        self.assertLess(pvc_slot_idx, buffer.PRIORITY_SLOTS)
+
+        # 2. Verify periodic slots (5..9) sampled representative dive phases
+        periodic_offsets = [buffer.slots[idx].offset_sec for idx in range(buffer.PRIORITY_SLOTS, buffer.TOTAL_SLOTS)]
+        self.assertEqual(len(periodic_offsets), 5)
+        # Each phase bin should be populated
+        self.assertTrue(any(0 <= off < 120 for off in periodic_offsets), "Missing descent phase sample (0-120s)")
+        self.assertTrue(any(480 <= off <= 600 for off in periodic_offsets), "Missing pre-surfacing phase sample (480-600s)")
+
+        # 3. Verify assembled 196-byte DolphinSuperFrame contains the PVC and valid CRC
+        superframe_bytes = buffer.assemble_superframe(tag_id=0x4448)
+        self.assertEqual(len(superframe_bytes), 196)
+
+        parsed = DolphinPriorityDiveBuffer.parse_superframe(superframe_bytes)
+        self.assertTrue(parsed['crc_valid'])
+        self.assertEqual(parsed['tag_id'], 0x4448)
+        self.assertEqual(parsed['base_timestamp_sec'], dive_start)
+        self.assertTrue(parsed['status_bitmask'] & FLAG_ANOMALY)
+        self.assertIn(180, parsed['window_offsets_sec'])
+
+    def test_superframe_pack_unpack_integrity(self):
+        """Test binary pack, unpack, and CRC-16 corruption detection for 196-byte SuperFrame."""
+        buffer = DolphinPriorityDiveBuffer()
+        buffer.start_new_dive(1699500000)
+
+        for i in range(10):
+            latents = np.full(16, fill_value=i, dtype=np.int8)
+            flags = FLAG_ANOMALY if i == 0 else FLAG_OK
+            buffer.push(1699500000 + i * 50, 100 + i * 10, flags, latents)
+
+        frame_bytes = buffer.assemble_superframe(tag_id=0x1234)
+        self.assertEqual(len(frame_bytes), 196)
+
+        parsed = DolphinPriorityDiveBuffer.parse_superframe(frame_bytes)
+        self.assertTrue(parsed['crc_valid'])
+        self.assertEqual(parsed['tag_id'], 0x1234)
+        self.assertEqual(parsed['window_count'], 10)
+
+        # Corrupt 1 byte in the payload
+        corrupted_bytes = bytearray(frame_bytes)
+        corrupted_bytes[50] ^= 0xFF
+        corrupted_parsed = DolphinPriorityDiveBuffer.parse_superframe(bytes(corrupted_bytes))
+        self.assertFalse(corrupted_parsed['crc_valid'], "Corrupted SuperFrame failed to detect CRC error!")
+
+    def test_isoelectric_denominator_trap_resolution(self):
+        """Test that peak-normalized PRD solves the isoelectric denominator trap.
+
+        In flatline/diastolic pause baselines, signal energy ||x||_2 -> 0.
+        A tiny microvolt reconstruction residual (e.g. 0.015 mV) causes standard PRD
+        to explode to >40%, while Peak-Normalized PRD properly normalizes by cardiac
+        beat energy (RMS ~0.40) keeping PRD < 4.0%.
+        """
+        # Baseline with flatline plus small 0.015 mV residual error
+        flat_ecg = generate_diving_bradycardia_ecg(length=256, has_beat=False, random_seed=100)
+        noisy_flat = flat_ecg + 0.015 * np.ones_like(flat_ecg)
+
+        res = self.evaluator.evaluate_waveform(flat_ecg, noisy_flat)
+
+        # Standard PRD inflates heavily due to near-zero denominator
+        self.assertGreater(res['prd_percent'], 30.0, "Expected standard PRD to inflate on flatline")
+
+        # Peak-normalized PRD remains physiologically bounded
+        self.assertLess(res['prd_peak_norm_percent'], 5.0,
+                        f"Peak-norm PRD {res['prd_peak_norm_percent']:.2f}% should be < 5.0% on flatline")
+        self.assertAlmostEqual(res['rmse'], 0.015, places=3)
 
 
 if __name__ == '__main__':

@@ -219,12 +219,14 @@ class PhysiologicalDataset(Dataset):
         sampling_rate: float = 256.0,
         regime_weights: Optional[Dict[str, float]] = None,
         noise_level: str = 'clean',
+        signal_type: Optional[str] = None,
         seed: Optional[int] = None
     ):
         self.num_samples = num_samples
         self.length = length
         self.sampling_rate = sampling_rate
         self.noise_level = noise_level
+        self.signal_type = signal_type
 
         if seed is not None:
             np.random.seed(seed)

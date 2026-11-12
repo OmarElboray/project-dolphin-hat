@@ -81,10 +81,11 @@ int main() {
         printf("[+] Single-Window Telemetry Frame: %zu bytes (CRC-16: %s)\n",
                frame_bytes, dolphin_hat::telemetry::TelemetryPacker::verify_frame(frame) ? "VALID" : "CORRUPT");
 
-        // 3. Multi-Window DolphinSuperFrame Packaging (176 bytes)
-        dolphin_hat::telemetry::DolphinRtcRingBuffer<10> rtc_buffer;
+        // 3. Multi-Window DolphinSuperFrame Packaging (196 bytes)
+        dolphin_hat::telemetry::DolphinPriorityDiveBuffer rtc_buffer;
+        rtc_buffer.start_new_dive(1699000000);
         for (uint16_t w = 0; w < 10; ++w) {
-            rtc_buffer.push(1699000000 + w, 150, status_flags, latents); // 15.0m depth
+            rtc_buffer.push(1699000000 + w * 60, 150, status_flags, latents); // 15.0m depth
         }
 
         dolphin_hat::telemetry::DolphinSuperFrame super_frame;

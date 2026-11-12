@@ -162,8 +162,8 @@ def compare_satellite_superframing_dive_cycle(
     A marine mammal dives for 10 minutes (600 seconds) and surfaces for 30 seconds.
     - Single-Window (28 B): Transmitting 600 single windows requires 600 SBD bursts (1500 sec airtime!),
       which is physically impossible during a 30s surface interval and costs 2,250 Joules!
-    - 10-Window SuperFrame (176 B): Batches 10 windows into 176 bytes (under 340B limit).
-      Can flush priority windows in rapid bursts during the 30s surfacing window.
+    - 10-Window SuperFrame (196 B): Batches 10 windows into 196 bytes (14B header + 20B relative offsets + 160B payload + 2B CRC, under 340B limit).
+      Can flush priority and periodic windows in rapid bursts during the 30s surfacing window.
     """
     total_windows = int(dive_duration_min * 60) # 600 windows
     total_compute_energy_j = (total_windows * mcu_inference_energy_mj) / 1000.0 # 0.175 J
@@ -172,7 +172,7 @@ def compare_satellite_superframing_dive_cycle(
     energy_10_single_windows_j = 10 * 3.75 # 37.5 Joules (10 separate satellite connections!)
     airtime_10_single_windows_s = 10 * 2.5 # 25.0 seconds
 
-    # 10-Window SuperFrame (176 bytes):
+    # 10-Window SuperFrame (196 bytes):
     energy_1_superframe_j = 1 * 3.75 # 3.75 Joules (1 single satellite burst!)
     airtime_1_superframe_s = 2.5 # 2.5 seconds
 
@@ -298,14 +298,14 @@ def print_energy_profile_report():
     print("+-------------------------------------------+-----------------------+-----------------------+")
     print("| Metric                                    | 10 Single Windows     | 1 Dolphin SuperFrame  |")
     print("+-------------------------------------------+-----------------------+-----------------------+")
-    print(f"| Payload Format                            | 10 x 28 B packets     | 1 x 176 B SuperFrame  |")
+    print(f"| Payload Format                            | 10 x 28 B packets     | 1 x 196 B SuperFrame  |")
     print(f"| Satellite Airtime Required                | 25.0 seconds          | 2.5 seconds           |")
     print(f"| Feasible in 30s Surface Window?           | NO (Protocol timeout) | YES (Fast 2.5s burst) |")
     print(f"| Satellite Transmission Energy             | {dive_comp['single_window_energy_10w_j']:>17.2f} J  | {dive_comp['superframe_energy_10w_j']:>17.2f} J  |")
     print(f"| Satellite Energy Reduction                |             Baseline  | {dive_comp['satellite_energy_reduction_pct']:>15.1f} %% saved|")
     print("+-------------------------------------------+-----------------------+-----------------------+")
     print(f"  * Total Edge Inference Energy (600 Windows): {dive_comp['total_compute_energy_j']:.3f} Joules (<5%% of one single SBD burst!)")
-    print("\n[CONCLUSION]: 176-byte Super-Framing reduces satellite uplink energy by 90% and enables")
+    print("\n[CONCLUSION]: 196-byte Priority Super-Framing reduces satellite uplink energy by 90% and enables")
     print("transmitting full physiological histories within narrow 30-second breathing intervals.")
 
 

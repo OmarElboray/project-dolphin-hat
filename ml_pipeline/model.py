@@ -185,16 +185,22 @@ class Biotelemetry1DDecoder(nn.Module):
     """Server-side Morphological Reconstruction Decoder.
 
     Reconstructs the original 1D physiological time-series from the latent vector.
-    Can be fine-tuned directly on discrete quantized latent vectors to compensate for
-    fixed-point rounding drift.
+    Supports Flag-Conditioning: accepts the MCU's 4-bit physiological status bitmask
+    (FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT, FLAG_BRADYCARDIA, FLAG_ANOMALY) via a small
+    conditioning projection. This costs 0 extra MACs on the MCU and 0 extra telemetry
+    bytes while allowing the server decoder to specialize across cardiac regimes.
     """
 
     def __init__(self, out_channels: int = 1, output_length: int = 256,
-                 latent_dim: int = 16):
+                 latent_dim: int = 16, num_flags: int = 4):
         super().__init__()
         self.out_channels = out_channels
         self.output_length = output_length
         self.latent_dim = latent_dim
+        self.num_flags = num_flags
+
+        # Conditioning projection from 4-bit status flags to latent space
+        self.flag_proj = nn.Linear(num_flags, latent_dim, bias=False)
 
         self.initial_length = output_length // 16
         self.initial_channels = 64
@@ -217,8 +223,15 @@ class Biotelemetry1DDecoder(nn.Module):
             bias=True
         )
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Decode latent vector z -> reconstructed waveform."""
+    def forward(self, z: torch.Tensor, flags: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Decode latent vector z -> reconstructed waveform, conditioned on status flags."""
+        if flags is not None:
+            if flags.dtype != torch.float32:
+                flags = flags.float()
+            if flags.dim() == 1 and z.dim() == 2:
+                flags = flags.unsqueeze(0).expand(z.size(0), -1)
+            z = z + self.flag_proj(flags)
+
         x = self.fc_project(z)
         x = x.view(-1, self.initial_channels, self.initial_length)
         x = self.stage1(x)
@@ -228,15 +241,45 @@ class Biotelemetry1DDecoder(nn.Module):
         return x
 
 
+def extract_physiological_flags(x_batch: torch.Tensor) -> torch.Tensor:
+    """Extracts 4-bit status flags matching MCU O(N) integer analysis:
+    Bits: [FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT, FLAG_BRADYCARDIA, FLAG_ANOMALY].
+    Returns shape: (batch_size, 4).
+    """
+    b_sz = x_batch.size(0)
+    flags = torch.zeros(b_sz, 4, device=x_batch.device, dtype=torch.float32)
+    x_np = x_batch.detach().cpu().numpy()
+
+    for i in range(b_sz):
+        sig = x_np[i].flatten()
+        val_range = float(np.ptp(sig))
+        slew = float(np.mean(np.abs(np.diff(sig)))) if len(sig) > 1 else 0.0
+
+        peaks = (sig > 0.45)
+        p_count = int(np.sum((peaks[1:] & ~peaks[:-1])))
+
+        if val_range < 0.05:
+            flags[i, 0] = 1.0 # FLAG_LEAD_OFF
+        if slew > 0.15:
+            flags[i, 1] = 1.0 # FLAG_HIGH_ARTIFACT
+        if p_count <= 1 and val_range >= 0.20:
+            flags[i, 2] = 1.0 # FLAG_BRADYCARDIA
+        if float(np.min(sig)) < -0.40:
+            flags[i, 3] = 1.0 # FLAG_ANOMALY
+
+    return flags
+
+
 class Biotelemetry1DVAE(nn.Module):
     """Full 1D-VAE system for Project Dolphin Hat."""
 
     def __init__(self, in_channels: int = 1, signal_length: int = 256,
-                 latent_dim: int = 16, bottleneck_bits: int = 8):
+                 latent_dim: int = 16, bottleneck_bits: int = 8, num_flags: int = 4):
         super().__init__()
         self.signal_length = signal_length
         self.latent_dim = latent_dim
         self.bottleneck_bits = bottleneck_bits
+        self.num_flags = num_flags
 
         self.encoder = Biotelemetry1DEncoder(
             in_channels=in_channels,
@@ -247,7 +290,8 @@ class Biotelemetry1DVAE(nn.Module):
         self.decoder = Biotelemetry1DDecoder(
             out_channels=in_channels,
             output_length=signal_length,
-            latent_dim=latent_dim
+            latent_dim=latent_dim,
+            num_flags=num_flags
         )
 
     def reparameterize(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
@@ -256,17 +300,19 @@ class Biotelemetry1DVAE(nn.Module):
         eps = torch.randn_like(std)
         return mu + eps * std
 
-    def forward(self, x: torch.Tensor, deterministic: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward pass.
-
-        If deterministic=True, uses mu directly (no Gaussian noise sampling) to mirror MCU inference.
-        """
+    def forward(self, x: torch.Tensor, flags: Optional[torch.Tensor] = None,
+                deterministic: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Forward pass conditioned on physiological flags."""
         mu, log_var = self.encoder(x)
         if deterministic or not self.training:
             z = mu
         else:
             z = self.reparameterize(mu, log_var)
-        recon_x = self.decoder(z)
+
+        if flags is None and self.num_flags > 0:
+            flags = extract_physiological_flags(x)
+
+        recon_x = self.decoder(z, flags=flags)
         return recon_x, mu, log_var
 
     def loss_function(self, recon_x: torch.Tensor, x: torch.Tensor,
@@ -284,16 +330,52 @@ class Biotelemetry1DVAE(nn.Module):
         }
 
     def decode_from_quantized(self, q_int: np.ndarray, scale: float, zero_point: int,
+                              flags: Optional[np.ndarray] = None,
                               device: Optional[torch.device] = None) -> np.ndarray:
-        """Server-side decoding from received telemetry integer payload."""
+        """Server-side decoding from received telemetry integer payload and status flags."""
         deq_float = dequantize_from_int(q_int, scale, zero_point)
         z = torch.from_numpy(deq_float)
         if device is not None:
             z = z.to(device)
+
+        flags_t = None
+        if flags is not None:
+            flags_t = torch.from_numpy(np.asarray(flags, dtype=np.float32))
+            if device is not None:
+                flags_t = flags_t.to(device)
+
         self.decoder.eval()
         with torch.no_grad():
-            recon = self.decoder(z).cpu().numpy()
+            recon = self.decoder(z, flags=flags_t).cpu().numpy()
         return recon
+
+    def calibrate_quantization(self, dataloader, device: torch.device,
+                               num_batches: int = 30, percentile_clip: float = 99.5):
+        """Calibrate latent scale and zero-point parameters using robust percentile clipping.
+        Protects against extreme PVC spikes diluting the dynamic range of Normal Sinus Rhythm.
+        """
+        self.eval()
+        all_mus = []
+        with torch.no_grad():
+            for idx, batch in enumerate(dataloader):
+                if idx >= num_batches:
+                    break
+                x = batch[0] if isinstance(batch, (list, tuple)) else batch
+                x = x.to(device)
+                feat = self.encoder.forward_features(x)
+                mu = self.encoder.fc_mu(feat)
+                all_mus.append(mu.cpu().numpy().flatten())
+
+        if all_mus:
+            all_mus_arr = np.concatenate(all_mus)
+            p_low = float(np.percentile(all_mus_arr, 100.0 - percentile_clip))
+            p_high = float(np.percentile(all_mus_arr, percentile_clip))
+        else:
+            p_low, p_high = -3.0, 3.0
+
+        scale, zp = compute_quantization_params(p_low, p_high, self.encoder.qmin, self.encoder.qmax)
+        self.encoder.latent_scale.fill_(scale)
+        self.encoder.latent_zero_point.fill_(zp)
 
     def fine_tune_latent_shift(
         self,
@@ -302,32 +384,15 @@ class Biotelemetry1DVAE(nn.Module):
         lr: float = 3e-4,
         lambda_deriv: float = 0.25,
         mode: str = 'int8',
+        use_flags: bool = True,
         device: torch.device = torch.device('cpu')
     ) -> list:
-        """Phase 2: Latent-Shift Fine-Tuning with Derivative-Weighted Morphological Loss.
-
-        Freezes the encoder and trains ONLY the server decoder on deterministic/quantized
-        latent outputs using:
-            Loss = MSE(x, x_hat) + lambda_deriv * MSE(Delta x, Delta x_hat)
-        where Delta x = x[t] - x[t-1].
-        This forces the reconstructed waveform to accurately track steep physiological
-        slopes (R-peaks, systolic upstrokes), eliminating peak blunting and duration error.
-
-        Args:
-            dataloader: Training set DataLoader.
-            epochs: Number of fine-tuning epochs.
-            lr: Learning rate for decoder optimizer.
-            lambda_deriv: Weighting factor for first-order temporal derivative loss.
-            mode: 'int8', 'int16', or 'float32' (for unquantized deterministic baseline).
-            device: Compute device.
-        """
+        """Phase 2: Latent-Shift Fine-Tuning with Flag Conditioning and Derivative Loss."""
         self.to(device)
-        # 1. Freeze Encoder
         for param in self.encoder.parameters():
             param.requires_grad = False
         self.encoder.eval()
 
-        # 2. Decoder parameters remain trainable
         for param in self.decoder.parameters():
             param.requires_grad = True
         self.decoder.train()
@@ -342,50 +407,41 @@ class Biotelemetry1DVAE(nn.Module):
 
         for epoch in range(epochs):
             total_loss = 0.0
-            total_mse = 0.0
-            total_deriv = 0.0
             count = 0
 
             for batch in dataloader:
                 x = batch[0] if isinstance(batch, (list, tuple)) else batch
                 x = x.to(device)
 
+                flags_t = extract_physiological_flags(x) if use_flags else None
+
                 with torch.no_grad():
                     mu = self.encoder.deterministic_encode(x, quantize=False)
                     if mode == 'float32':
                         z_in = mu
                     else:
-                        # Simulate MCU integer quantization grid
                         mu_np = mu.cpu().numpy()
                         q_int = quantize_to_int(mu_np, scale, zp, dtype=dtype)
                         deq_np = dequantize_from_int(q_int, scale, zp)
                         z_in = torch.from_numpy(deq_np).to(device)
 
-                # Reconstruct
                 optimizer.zero_grad()
-                recon_x = self.decoder(z_in)
+                recon_x = self.decoder(z_in, flags=flags_t)
 
-                # 1. Standard Pointwise MSE Loss
                 loss_mse = F.mse_loss(recon_x, x)
-
-                # 2. First-Derivative (Slope) Morphological Loss: Delta x_t = x_t - x_{t-1}
                 diff_recon = recon_x[:, :, 1:] - recon_x[:, :, :-1]
                 diff_target = x[:, :, 1:] - x[:, :, :-1]
                 loss_deriv = F.mse_loss(diff_recon, diff_target)
 
-                # Composite loss
                 loss = loss_mse + lambda_deriv * loss_deriv
                 loss.backward()
                 optimizer.step()
 
                 b_sz = x.size(0)
                 total_loss += loss.item() * b_sz
-                total_mse += loss_mse.item() * b_sz
-                total_deriv += loss_deriv.item() * b_sz
                 count += b_sz
 
             scheduler.step()
-            avg_loss = total_loss / max(1, count)
-            history.append(avg_loss)
+            history.append(total_loss / max(1, count))
 
         return history

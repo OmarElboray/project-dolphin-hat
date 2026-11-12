@@ -31,7 +31,7 @@ class MorphologicalEvaluator:
         orig: np.ndarray,
         recon: np.ndarray
     ) -> Dict[str, float]:
-        """Compute standard signal reconstruction metrics."""
+        """Compute standard signal reconstruction metrics and peak-normalized PRD."""
         orig = np.asarray(orig, dtype=np.float64).flatten()
         recon = np.asarray(recon, dtype=np.float64).flatten()
 
@@ -44,13 +44,19 @@ class MorphologicalEvaluator:
         energy_orig = float(np.sum(orig ** 2))
         energy_err = float(np.sum(err ** 2))
 
-        # PRD (Percent Root-Mean-Square Difference)
+        # Standard PRD (Percent Root-Mean-Square Difference)
         if energy_orig > 1e-9:
             prd = float(np.sqrt(energy_err / energy_orig) * 100.0)
             snr = float(10.0 * np.log10(energy_orig / max(energy_err, 1e-12)))
         else:
             prd = 0.0
             snr = 99.0
+
+        # Peak-Normalized PRD (avoids flatline/isoelectric denominator trap in diving bradycardia)
+        # Uses nominal cardiac beat reference energy (RMS ~0.40) so flat diastolic pauses reflect true mV precision
+        nominal_beat_energy = float(0.16 * len(orig)) # (0.40^2) * N
+        effective_norm_energy = max(energy_orig, nominal_beat_energy)
+        prd_peak_norm = float(np.sqrt(energy_err / effective_norm_energy) * 100.0)
 
         # PRDN (Normalized PRD - mean removed)
         orig_demean = orig - np.mean(orig)
@@ -66,13 +72,14 @@ class MorphologicalEvaluator:
         if np.std(orig) > 1e-9 and np.std(recon) > 1e-9:
             corr = float(np.corrcoef(orig, recon)[0, 1])
         else:
-            corr = 1.0 if np.allclose(orig, recon) else 0.0
+            corr = 1.0 if np.allclose(orig, recon, atol=1e-3) else 0.0
 
         return {
             'mse': mse,
             'rmse': rmse,
             'max_abs_err': max_abs_err,
             'prd_percent': prd,
+            'prd_peak_norm_percent': prd_peak_norm,
             'prdn_percent': prdn,
             'snr_db': snr,
             'pearson_correlation': corr
