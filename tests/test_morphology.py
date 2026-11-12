@@ -206,6 +206,46 @@ class TestMorphologicalEvaluation(unittest.TestCase):
                         f"Peak-norm PRD {res['prd_peak_norm_percent']:.2f}% should be < 5.0% on flatline")
         self.assertAlmostEqual(res['rmse'], 0.015, places=3)
 
+    def test_per_window_flag_bitpacking_and_no_bleed(self):
+        """Test per-window StatusFlags bit-packing into uint16_t metadata.
+
+        Verifies that:
+        - Slot 0: PVC with FLAG_ANOMALY at t=180s
+        - Slot 5: Normal Sinus with FLAG_OK (0x00) at t=60s
+        When assembled into a 196-byte DolphinSuperFrame and parsed on the server:
+        - Slot 0 recovers exactly (offset_sec=180, flags=FLAG_ANOMALY)
+        - Slot 5 recovers exactly (offset_sec=60, flags=FLAG_OK)
+        - No flag bleed occurs across windows despite the cumulative header bitmask.
+        """
+        buffer = DolphinPriorityDiveBuffer()
+        buffer.start_new_dive(1700000000)
+
+        # Slot 0: PVC anomaly at t=180s
+        pvc_lat = np.full(16, fill_value=42, dtype=np.int8)
+        buffer.push(1700000000 + 180, 200, FLAG_ANOMALY, pvc_lat)
+
+        # Slot 5 (periodic descent phase): Normal Sinus at t=60s
+        norm_lat = np.full(16, fill_value=7, dtype=np.int8)
+        buffer.push(1700000000 + 60, 50, FLAG_OK, norm_lat)
+
+        superframe_bytes = buffer.assemble_superframe(tag_id=0xCAFE)
+        self.assertEqual(len(superframe_bytes), 196)
+
+        parsed = DolphinPriorityDiveBuffer.parse_superframe(superframe_bytes)
+        self.assertTrue(parsed['crc_valid'])
+
+        # Verify Slot 0
+        self.assertEqual(parsed['window_offsets_sec'][0], 180)
+        self.assertEqual(parsed['window_flags'][0], FLAG_ANOMALY)
+
+        # Verify Slot 5 (Periodic slot for 60s)
+        self.assertEqual(parsed['window_offsets_sec'][5], 60)
+        self.assertEqual(parsed['window_flags'][5], FLAG_OK)
+
+        # Ensure no flag bleed: Slot 5 must NOT have FLAG_ANOMALY even though header bitmask does
+        self.assertTrue(parsed['status_bitmask'] & FLAG_ANOMALY)
+        self.assertEqual(parsed['window_flags'][5], FLAG_OK)
+
 
 if __name__ == '__main__':
     unittest.main()

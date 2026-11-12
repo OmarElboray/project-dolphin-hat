@@ -114,21 +114,21 @@ def evaluate_regime_reconstruction(
 
 
 def run_anomaly_benchmark(
-    epochs_base: int = 18,
-    epochs_finetune: int = 8,
+    epochs_base: int = 25,
+    epochs_finetune: int = 12,
     samples_per_regime: int = 50,
     device_name: str = 'cpu'
 ):
     device = torch.device(device_name if torch.cuda.is_available() and 'cuda' in device_name else 'cpu')
     print("=========================================================================================")
-    print(" PROJECT DOLPHIN HAT v2.0 — ANOMALY & EXTREME DIVE MORPHOLOGY BENCHMARK (PHASE 5)")
-    print(" Flag-Conditioned Decoder + 99.5th Percentile Quantization + Peak-Normalized PRD")
+    print(" PROJECT DOLPHIN HAT v2.0 — ANOMALY & EXTREME DIVE MORPHOLOGY BENCHMARK (PHASE 6)")
+    print(" FiLM-Conditioned Decoder + 99.5th Percentile Quantization + Peak-Normalized PRD")
     print("=========================================================================================\n")
 
     # 1. Generate multi-regime training dataset
     print("[*] Generating multi-regime training dataset (Normal, Bradycardia, PVC, Hypoxic T-Inversion)...")
     train_dataset = PhysiologicalDataset(
-        num_samples=600,
+        num_samples=1000,
         regime_weights={'normal': 0.40, 'bradycardia': 0.25, 'pvc': 0.20, 'hypoxic_t_inversion': 0.15},
         seed=101
     )
@@ -166,9 +166,9 @@ def run_anomaly_benchmark(
     zp8 = int(model.encoder.latent_zero_point.item())
     print(f"    Calibrated Scale: {s8:.6f}, Zero-Point: {zp8} (Protects Normal Sinus dynamic range)")
 
-    # 4. Latent-Shift Fine-Tuning with Flag-Conditioned Decoder & Derivative Loss
-    print("[*] Fine-tuning Flag-Conditioned Decoder with derivative-weighted morphological loss...")
-    model.fine_tune_latent_shift(train_loader, epochs=epochs_finetune, lr=3e-4, lambda_deriv=0.35,
+    # 4. Latent-Shift Fine-Tuning with FiLM-Conditioned Decoder & Derivative Loss
+    print("[*] Fine-tuning FiLM-Conditioned Decoder with derivative-weighted morphological loss...")
+    model.fine_tune_latent_shift(train_loader, epochs=epochs_finetune, lr=4e-4, lambda_deriv=0.20,
                                  mode='int8', use_flags=True, device=device)
 
     # 5. Generate distinct test sets for each regime
@@ -250,9 +250,9 @@ def run_anomaly_benchmark(
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Run Anomaly Reconstruction Benchmark")
-    parser.add_argument('--epochs-base', type=int, default=18)
-    parser.add_argument('--epochs-finetune', type=int, default=8)
-    parser.add_argument('--samples', type=int, default=40)
+    parser.add_argument('--epochs-base', type=int, default=25)
+    parser.add_argument('--epochs-finetune', type=int, default=12)
+    parser.add_argument('--samples', type=int, default=50)
     parser.add_argument('--device', type=str, default='cpu')
     args = parser.parse_args()
 

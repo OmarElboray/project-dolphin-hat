@@ -93,6 +93,37 @@ class Test1DVAEArchitecture(unittest.TestCase):
         self.assertFalse(torch.equal(self.model.decoder.final_conv.weight, initial_dec_weight),
                          "Decoder weights must be updated to adapt to the quantization grid!")
 
+    def test_film_conditioning_modulation(self):
+        """Verify FiLM conditioning behavior in Biotelemetry1DDecoder.
+        - Zero flags (FLAG_OK) / None produce identical output (identity modulation).
+        - Non-zero flags modulate layer features.
+        """
+        decoder = Biotelemetry1DDecoder(out_channels=1, output_length=self.signal_length,
+                                       latent_dim=self.latent_dim, num_flags=4)
+        decoder.eval()
+        z = torch.randn(2, self.latent_dim)
+
+        # 1. Unconditioned vs Zero flags:
+        out_none = decoder(z, flags=None)
+        out_zeros = decoder(z, flags=torch.zeros(2, 4))
+        self.assertTrue(torch.allclose(out_none, out_zeros, atol=1e-5),
+                        "Zero-flag modulation must match unconditioned identity pass!")
+
+        # 2. Modify FiLM weights to simulate trained parameters
+        torch.manual_seed(42)
+        with torch.no_grad():
+            decoder.film1.fc.weight.copy_(torch.randn_like(decoder.film1.fc.weight))
+            decoder.film1.fc.bias.copy_(torch.randn_like(decoder.film1.fc.bias))
+
+        flags_pvc = torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]) # FLAG_ANOMALY
+        flags_brady = torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]]) # FLAG_BRADYCARDIA
+
+        out_pvc = decoder(z, flags=flags_pvc)
+        out_brady = decoder(z, flags=flags_brady)
+
+        self.assertFalse(torch.allclose(out_pvc, out_brady, atol=1e-3),
+                         "Different flag conditionings must produce specialized waveform modulations!")
+
 
 if __name__ == '__main__':
     unittest.main()

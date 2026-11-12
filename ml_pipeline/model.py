@@ -181,13 +181,42 @@ class Biotelemetry1DEncoder(nn.Module):
         self.latent_zero_point.fill_(zp)
 
 
+class FiLMLayer(nn.Module):
+    """Feature-wise Linear Modulation (FiLM) layer.
+    Computes scale (gamma) and shift (beta) from the conditioning flag vector:
+        h_modulated = (1 + gamma) * h + beta
+    Weights and biases are initialized to zero so unconditioned or initial modulation is identity.
+    """
+
+    def __init__(self, num_flags: int, num_channels: int):
+        super().__init__()
+        self.fc = nn.Linear(num_flags, num_channels * 2)
+        nn.init.zeros_(self.fc.weight)
+        nn.init.zeros_(self.fc.bias)
+
+    def forward(self, h: torch.Tensor, flags: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if flags is None:
+            return h
+        if flags.dtype != torch.float32:
+            flags = flags.float()
+        if flags.dim() == 1 and h.dim() == 3:
+            flags = flags.unsqueeze(0).expand(h.size(0), -1)
+
+        params = self.fc(flags)
+        gamma, beta = torch.chunk(params, 2, dim=-1)
+        gamma = gamma.unsqueeze(-1)  # (B, C, 1)
+        beta = beta.unsqueeze(-1)    # (B, C, 1)
+        return (1.0 + gamma) * h + beta
+
+
 class Biotelemetry1DDecoder(nn.Module):
     """Server-side Morphological Reconstruction Decoder.
 
     Reconstructs the original 1D physiological time-series from the latent vector.
-    Supports Flag-Conditioning: accepts the MCU's 4-bit physiological status bitmask
-    (FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT, FLAG_BRADYCARDIA, FLAG_ANOMALY) via a small
-    conditioning projection. This costs 0 extra MACs on the MCU and 0 extra telemetry
+    Supports Feature-wise Linear Modulation (FiLM) conditioning: accepts the MCU's
+    4-bit physiological status bitmask (FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT,
+    FLAG_BRADYCARDIA, FLAG_ANOMALY) via scale and shift parameters across transposed
+    convolutional layers. This costs 0 extra MACs on the MCU and 0 extra telemetry
     bytes while allowing the server decoder to specialize across cardiac regimes.
     """
 
@@ -201,16 +230,21 @@ class Biotelemetry1DDecoder(nn.Module):
 
         # Conditioning projection from 4-bit status flags to latent space
         self.flag_proj = nn.Linear(num_flags, latent_dim, bias=False)
+        nn.init.zeros_(self.flag_proj.weight)
 
         self.initial_length = output_length // 16
         self.initial_channels = 64
         self.fc_project = nn.Linear(latent_dim, self.initial_channels * self.initial_length)
 
-        # Transposed Convolutional stages
+        # Transposed Convolutional stages with FiLM modulation
         # 16 -> 32 -> 64 -> 128 -> 256
+        self.film0 = FiLMLayer(num_flags, 64)
         self.stage1 = TransposeConv1DBlock(64, 64, kernel_size=5, stride=2, padding=2, output_padding=1)
+        self.film1 = FiLMLayer(num_flags, 64)
         self.stage2 = TransposeConv1DBlock(64, 32, kernel_size=5, stride=2, padding=2, output_padding=1)
+        self.film2 = FiLMLayer(num_flags, 32)
         self.stage3 = TransposeConv1DBlock(32, 16, kernel_size=5, stride=2, padding=2, output_padding=1)
+        self.film3 = FiLMLayer(num_flags, 16)
 
         # Final projection to raw signal amplitude
         self.final_conv = nn.ConvTranspose1d(
@@ -234,9 +268,13 @@ class Biotelemetry1DDecoder(nn.Module):
 
         x = self.fc_project(z)
         x = x.view(-1, self.initial_channels, self.initial_length)
+        x = self.film0(x, flags)
         x = self.stage1(x)
+        x = self.film1(x, flags)
         x = self.stage2(x)
+        x = self.film2(x, flags)
         x = self.stage3(x)
+        x = self.film3(x, flags)
         x = self.final_conv(x)
         return x
 

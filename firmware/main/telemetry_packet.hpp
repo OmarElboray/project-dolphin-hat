@@ -121,6 +121,23 @@ inline uint16_t compute_crc16(const uint8_t* data, size_t length) {
 }
 
 /**
+ * @brief Bit-packs per-window metadata into 16 bits:
+ * [15:12] - 4-bit StatusFlags (FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT, FLAG_BRADYCARDIA, FLAG_ANOMALY)
+ * [11:0]  - 12-bit elapsed timestamp offset in seconds (0 to 4,095 sec / 68.2 min)
+ */
+inline uint16_t pack_slot_metadata(uint16_t offset_sec, uint8_t flags) {
+    return (static_cast<uint16_t>(flags & 0x0F) << 12) | (offset_sec & 0x0FFF);
+}
+
+/**
+ * @brief Unpacks 16-bit slot metadata into elapsed timestamp offset and 4-bit StatusFlags.
+ */
+inline void unpack_slot_metadata(uint16_t raw_meta, uint16_t& offset_sec, uint8_t& flags) {
+    flags = static_cast<uint8_t>((raw_meta >> 12) & 0x0F);
+    offset_sec = raw_meta & 0x0FFF;
+}
+
+/**
  * @brief Priority-Triage Multi-Window Buffer for 10-Minute Dives.
  * Solves the naive ring-buffer overwrite trap:
  * Partitions 10 SuperFrame slots into:
@@ -220,7 +237,7 @@ public:
 
         uint8_t cum_status = FLAG_OK;
         for (size_t i = 0; i < TOTAL_SLOTS; ++i) {
-            frame.window_offsets_sec[i] = slots_[i].offset_sec;
+            frame.window_offsets_sec[i] = pack_slot_metadata(slots_[i].offset_sec, slots_[i].status_flags);
             cum_status |= slots_[i].status_flags;
             std::memcpy(&frame.payload[i * 16], slots_[i].latents, 16);
         }

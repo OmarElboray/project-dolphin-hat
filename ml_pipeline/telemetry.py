@@ -25,6 +25,21 @@ FLAG_BRADYCARDIA = 0x04
 FLAG_ANOMALY = 0x08
 
 
+def pack_slot_metadata(offset_sec: int, flags: int) -> int:
+    """Bit-packs per-window metadata into 16 bits:
+    [15:12] - 4-bit StatusFlags (FLAG_LEAD_OFF, FLAG_HIGH_ARTIFACT, FLAG_BRADYCARDIA, FLAG_ANOMALY)
+    [11:0]  - 12-bit elapsed timestamp offset in seconds (0 to 4,095 sec / 68.2 min)
+    """
+    return ((int(flags) & 0x0F) << 12) | (int(offset_sec) & 0x0FFF)
+
+
+def unpack_slot_metadata(raw_meta: int) -> tuple[int, int]:
+    """Unpacks 16-bit slot metadata into (offset_sec, status_flags)."""
+    flags = (raw_meta >> 12) & 0x0F
+    offset_sec = raw_meta & 0x0FFF
+    return offset_sec, flags
+
+
 def compute_crc16(data: bytes) -> int:
     """CRC-16-CCITT matching telemetry_packet.hpp (Poly: 0x1021, Init: 0xFFFF)."""
     crc = 0xFFFF
@@ -128,13 +143,13 @@ class DolphinPriorityDiveBuffer:
         return sum(1 for s in self.slots if s.is_occupied)
 
     def assemble_superframe(self, tag_id: int) -> bytes:
-        """Assembles binary 196-byte DolphinSuperFrame."""
+        """Assembles binary 196-byte DolphinSuperFrame with bit-packed per-window metadata."""
         cum_status = FLAG_OK
-        offsets = []
+        meta_words = []
         payload_bytes = bytearray()
 
         for s in self.slots:
-            offsets.append(s.offset_sec)
+            meta_words.append(pack_slot_metadata(s.offset_sec, s.status_flags))
             cum_status |= s.status_flags
             payload_bytes.extend(s.latents.tobytes())
 
@@ -151,7 +166,7 @@ class DolphinPriorityDiveBuffer:
             1000 # 1000 ms window interval
         )
 
-        offsets_bytes = struct.pack("<10H", *offsets) # 20 bytes
+        offsets_bytes = struct.pack("<10H", *meta_words) # 20 bytes bit-packed metadata
         data_to_crc = header_bytes + offsets_bytes + bytes(payload_bytes)
         crc16 = compute_crc16(data_to_crc)
         crc_bytes = struct.pack("<H", crc16)
@@ -160,7 +175,7 @@ class DolphinPriorityDiveBuffer:
 
     @staticmethod
     def parse_superframe(frame_bytes: bytes) -> Dict[str, Any]:
-        """Parses and validates a 196-byte DolphinSuperFrame."""
+        """Parses and validates a 196-byte DolphinSuperFrame and unpacks per-window metadata."""
         if len(frame_bytes) != 196:
             raise ValueError(f"Invalid frame length: expected 196 bytes, got {len(frame_bytes)}")
 
@@ -176,7 +191,14 @@ class DolphinPriorityDiveBuffer:
         if magic != MAGIC_BYTE or version != PROTOCOL_VERSION:
             raise ValueError(f"Magic or version mismatch: magic=0x{magic:02X}, version=0x{version:02X}")
 
-        offsets = struct.unpack("<10H", frame_bytes[14:34])
+        raw_meta = struct.unpack("<10H", frame_bytes[14:34])
+        offsets = []
+        window_flags = []
+        for word in raw_meta:
+            off, flg = unpack_slot_metadata(word)
+            offsets.append(off)
+            window_flags.append(flg)
+
         payload = np.frombuffer(frame_bytes[34:194], dtype=np.int8).reshape(10, 16)
 
         return {
@@ -187,7 +209,9 @@ class DolphinPriorityDiveBuffer:
             'window_count': win_count,
             'status_bitmask': status_mask,
             'window_interval_ms': interval_ms,
-            'window_offsets_sec': list(offsets),
+            'window_offsets_sec': offsets,
+            'window_flags': window_flags,
+            'raw_window_metadata': list(raw_meta),
             'latents': payload,
             'crc16': expected_crc,
             'crc_valid': crc_valid
