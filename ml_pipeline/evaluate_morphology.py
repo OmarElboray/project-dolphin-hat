@@ -131,12 +131,12 @@ class MorphologicalEvaluator:
             return {
                 'peaks_orig_count': 0,
                 'peaks_recon_count': n_recon,
+                'matched_peaks_count': 0,
                 'peak_detection_sensitivity': 1.0 if n_recon == 0 else 0.0,
                 'mean_timing_jitter_ms': 0.0,
                 'max_timing_jitter_ms': 0.0,
                 'mean_amplitude_error_percent': 0.0,
-                'mean_duration_error_ms': 0.0,
-                'morphological_fidelity_score': 100.0
+                'mean_duration_error_ms': 0.0
             }
 
         # Match peaks within a tolerance window (e.g., 50 ms)

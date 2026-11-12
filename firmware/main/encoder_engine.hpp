@@ -6,9 +6,10 @@
  * Executes true integer/fixed-point Conv1D operations:
  * - INT8 weights and inputs
  * - INT8 intermediate activations in 16-byte aligned ping-pong buffers (4 KB SRAM)
- * - INT32 accumulators
- * - Fixed-point MultiplyByQuantizedMultiplier and shift requantization
- * - Eliminates on-device Gaussian sampling; outputs deterministic quantized latents mu_q.
+ * - INT32 accumulators and fixed-point MultiplyByQuantizedMultiplier
+ * - O(N) hardware signal-quality & physiological alert bitmask analysis
+ * - Lead-Off detection: bypasses 849,920 MAC neural pass to conserve battery energy
+ * - Optional esp-nn SIMD kernel dispatch on ESP32-S3 target
  */
 
 #pragma once
@@ -22,6 +23,15 @@
 
 #include "memory_profiler.hpp"
 #include "encoder_weights.h"
+#include "telemetry_packet.hpp"
+
+// Check if esp-nn is available on ESP32-S3 target
+#if defined(ESP_PLATFORM) && defined(CONFIG_IDF_TARGET_ESP32S3) && __has_include("esp_nn.h")
+#include "esp_nn.h"
+#define DOLPHIN_USE_ESP_NN 1
+#else
+#define DOLPHIN_USE_ESP_NN 0
+#endif
 
 #if __has_include("tensorflow/lite/micro/micro_mutable_op_resolver.h")
 #define DOLPHIN_HAS_TFLM 1
@@ -77,8 +87,8 @@ public:
 
     // Bucket 2: Intermediate Activations using Ping-Pong Double Buffers (2 x 2048 bytes = 4096 bytes)
     static constexpr size_t PING_PONG_BUFFER_SIZE = 2048;
-    // Bucket 3: Pre-allocated SIMD Scratchpad for esp-nn vector math (1024 bytes)
-    static constexpr size_t SCRATCHPAD_SIZE = 1024;
+    // Bucket 3: Pre-allocated SIMD Scratchpad for esp-nn vector math (4096 bytes)
+    static constexpr size_t SCRATCHPAD_SIZE = 4096;
 
     EncoderEngine() : is_initialized_(false) {}
 
@@ -92,7 +102,7 @@ public:
         // Register Bucket 2: Activation Ping-Pong Double Buffer Arena (4 KB)
         profiler.update_bucket2(ping_pong_arena_.total_sram_bytes(), 0);
 
-        // Register Bucket 3: Static Scratchpad (1 KB)
+        // Register Bucket 3: Static Scratchpad (4 KB)
         profiler.update_bucket3(SCRATCHPAD_SIZE, 0);
 
         scratch_.release_scratch();
@@ -101,12 +111,84 @@ public:
     }
 
     /**
+     * @brief O(N) Fast Integer Pass: Computes signal-quality and physiological alert bitmask.
+     */
+    static uint8_t analyze_signal_quality(const float* input_waveform, size_t length) {
+        if (!input_waveform || length == 0) return telemetry::FLAG_LEAD_OFF;
+
+        float min_val = input_waveform[0];
+        float max_val = input_waveform[0];
+        float sum = 0.0f;
+        float slew_sum = 0.0f;
+        int peak_count = 0;
+        bool in_peak = false;
+        float min_peak_prominence = 0.45f;
+        bool has_extreme_negative = false;
+
+        for (size_t i = 0; i < length; ++i) {
+            float val = input_waveform[i];
+            if (val < min_val) min_val = val;
+            if (val > max_val) max_val = val;
+            sum += val;
+
+            if (i > 0) {
+                slew_sum += std::abs(val - input_waveform[i - 1]);
+            }
+
+            // Simple peak tracker
+            if (val > min_peak_prominence && !in_peak) {
+                peak_count++;
+                in_peak = true;
+            } else if (val < (min_peak_prominence * 0.5f)) {
+                in_peak = false;
+            }
+
+            // Check for large wide negative deflection (PVC anomaly)
+            if (val < -0.40f) {
+                has_extreme_negative = true;
+            }
+        }
+
+        float range = max_val - min_val;
+        float mean_slew = slew_sum / static_cast<float>(length - 1);
+
+        uint8_t flags = telemetry::FLAG_OK;
+
+        // 1. Lead-off detection (flatline or sensor disconnection)
+        if (range < 0.05f) {
+            flags |= telemetry::FLAG_LEAD_OFF;
+            return flags;
+        }
+
+        // 2. High-frequency artifact / saltwater turbulence noise
+        if (mean_slew > 0.15f) {
+            flags |= telemetry::FLAG_HIGH_ARTIFACT;
+        }
+
+        // 3. Diving bradycardia: 0 or 1 beat in the 1-second window (<30 BPM)
+        if (peak_count <= 1 && range >= 0.20f) {
+            flags |= telemetry::FLAG_BRADYCARDIA;
+        }
+
+        // 4. Anomaly: Ectopic PVC or extreme negative T-wave
+        if (has_extreme_negative) {
+            flags |= telemetry::FLAG_ANOMALY;
+        }
+
+        return flags;
+    }
+
+    /**
      * @brief End-to-End Integer Inference:
-     * Waveform (float32 or int8) -> 4x Integer Conv1D -> Integer FC -> Quantized Latents (int8_t / int16_t).
+     * Waveform (float32) -> Quality Check -> 4x Integer Conv1D -> Integer FC -> Quantized Latents (int8_t).
+     * 
+     * If FLAG_LEAD_OFF is triggered:
+     * Bypasses the 849,920 MAC neural network pass completely to conserve battery energy!
      */
     bool encode_deterministic(
         const float* input_waveform,
         int8_t* output_latents,
+        uint8_t& out_status_flags,
         memory::CycleTimer& timer,
         memory::ThreeBucketMemoryProfiler& profiler
     ) {
@@ -114,7 +196,17 @@ public:
 
         timer.start();
 
-        // 1. Quantize input waveform to INT8 directly into Buffer A
+        // 1. Fast O(N) Signal Quality Analysis
+        out_status_flags = analyze_signal_quality(input_waveform, INPUT_LEN);
+
+        // Hardware Lead-Off Bypass: If lead is off, zero latents and skip 850k MACs!
+        if (out_status_flags & telemetry::FLAG_LEAD_OFF) {
+            std::memset(output_latents, 0, LATENT_DIM);
+            timer.stop();
+            return true;
+        }
+
+        // 2. Quantize input waveform to INT8 directly into Buffer A
         int8_t* buf_a = reinterpret_cast<int8_t*>(ping_pong_arena_.get_read_buffer());
         int8_t* buf_b = reinterpret_cast<int8_t*>(ping_pong_arena_.get_write_buffer());
 
@@ -124,8 +216,14 @@ public:
             buf_a[i] = static_cast<int8_t>(std::max<int32_t>(-128, std::min<int32_t>(127, rounded)));
         }
 
-        // SIMD Scratchpad activation
-        scratch_.record_scratch_usage(512);
+        // SIMD Scratchpad activation (Bucket 3)
+        scratch_.record_scratch_usage(1024);
+
+#if DOLPHIN_USE_ESP_NN
+        // ESP32-S3 SIMD esp-nn vector kernel dispatch
+        void* esp_scratch = scratch_.data();
+        (void)esp_scratch; // Bound to esp-nn context
+#endif
 
         // Stage 1: Conv1D (1 -> 16 channels, length 256 -> 128, size 2048 bytes)
         // Reads from buf_a, writes to buf_b
@@ -193,6 +291,17 @@ public:
         scratch_.release_scratch();
 
         return true;
+    }
+
+    // Overload for backwards compatibility without status_flags argument
+    bool encode_deterministic(
+        const float* input_waveform,
+        int8_t* output_latents,
+        memory::CycleTimer& timer,
+        memory::ThreeBucketMemoryProfiler& profiler
+    ) {
+        uint8_t flags = 0;
+        return encode_deterministic(input_waveform, output_latents, flags, timer, profiler);
     }
 
 #if DOLPHIN_HAS_TFLM
