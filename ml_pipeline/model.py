@@ -355,9 +355,14 @@ class Biotelemetry1DVAE(nn.Module):
 
     def loss_function(self, recon_x: torch.Tensor, x: torch.Tensor,
                       mu: torch.Tensor, log_var: torch.Tensor,
-                      beta: float = 1.0) -> Dict[str, torch.Tensor]:
-        """Beta-VAE loss with MSE reconstruction + KL divergence."""
-        recon_loss = F.mse_loss(recon_x, x, reduction='mean')
+                      beta: float = 1.0, alpha_focal: float = 0.0) -> Dict[str, torch.Tensor]:
+        """Beta-VAE loss with MSE/Focal reconstruction + KL divergence."""
+        if alpha_focal > 0.0:
+            w_t = 1.0 + alpha_focal * (x ** 2)
+            recon_loss = torch.mean(w_t * ((recon_x - x) ** 2))
+        else:
+            recon_loss = F.mse_loss(recon_x, x, reduction='mean')
+
         # KL divergence: -0.5 * sum(1 + log(sigma^2) - mu^2 - sigma^2)
         kld_loss = -0.5 * torch.mean(1 + log_var - mu.pow(2) - log_var.exp())
         total_loss = recon_loss + beta * kld_loss
@@ -421,11 +426,12 @@ class Biotelemetry1DVAE(nn.Module):
         epochs: int = 6,
         lr: float = 3e-4,
         lambda_deriv: float = 0.25,
+        alpha_focal: float = 4.0,
         mode: str = 'int8',
         use_flags: bool = True,
         device: torch.device = torch.device('cpu')
     ) -> list:
-        """Phase 2: Latent-Shift Fine-Tuning with Flag Conditioning and Derivative Loss."""
+        """Phase 2: Latent-Shift Fine-Tuning with FiLM Conditioning, Derivative Loss & Focal QRS Weighting."""
         self.to(device)
         for param in self.encoder.parameters():
             param.requires_grad = False
@@ -466,10 +472,18 @@ class Biotelemetry1DVAE(nn.Module):
                 optimizer.zero_grad()
                 recon_x = self.decoder(z_in, flags=flags_t)
 
-                loss_mse = F.mse_loss(recon_x, x)
-                diff_recon = recon_x[:, :, 1:] - recon_x[:, :, :-1]
-                diff_target = x[:, :, 1:] - x[:, :, :-1]
-                loss_deriv = F.mse_loss(diff_recon, diff_target)
+                if alpha_focal > 0.0:
+                    w_t = 1.0 + alpha_focal * (x ** 2)
+                    loss_mse = torch.mean(w_t * ((recon_x - x) ** 2))
+                    w_diff = 0.5 * (w_t[:, :, 1:] + w_t[:, :, :-1])
+                    diff_recon = recon_x[:, :, 1:] - recon_x[:, :, :-1]
+                    diff_target = x[:, :, 1:] - x[:, :, :-1]
+                    loss_deriv = torch.mean(w_diff * ((diff_recon - diff_target) ** 2))
+                else:
+                    loss_mse = F.mse_loss(recon_x, x)
+                    diff_recon = recon_x[:, :, 1:] - recon_x[:, :, :-1]
+                    diff_target = x[:, :, 1:] - x[:, :, :-1]
+                    loss_deriv = F.mse_loss(diff_recon, diff_target)
 
                 loss = loss_mse + lambda_deriv * loss_deriv
                 loss.backward()

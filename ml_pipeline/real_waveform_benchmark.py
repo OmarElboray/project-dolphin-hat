@@ -171,27 +171,32 @@ def run_real_waveform_benchmark(
     print(f"    - Sliced Windows    : {total_windows} non-overlapping 1-second windows (256 samples each)\n")
 
     # 2. Strict Train / Evaluation Partition
-    # Use first 60 seconds (0 - 60s) for domain calibration, augmented via stride-64 sliding windows
+    # First 60 seconds (0 - 60s) for domain calibration, augmented via dense stride=4 sliding windows
     # Strictly hold out remaining 240 seconds (60 - 300s, 4 full minutes!) for non-overlapping evaluation
     calib_raw = resampled_ecg[:60 * 256]
-    calib_augmented = [calib_raw[i:i+256] for i in range(0, len(calib_raw) - 256 + 1, 64)]
-    calib_windows = np.array(calib_augmented, dtype=np.float32)
+    calib_slices = []
+    np.random.seed(42)
+    for i in range(0, len(calib_raw) - 256 + 1, 4):
+        win = calib_raw[i:i+256]
+        calib_slices.append(win)
+        # Augmentation: circular phase shifts & +/-10% scale across QRS positions
+        if i % 8 == 0:
+            shift = np.random.randint(-24, 25)
+            scale_aug = float(np.random.uniform(0.90, 1.10))
+            calib_slices.append(np.roll(win, shift) * scale_aug)
+    calib_windows = np.array(calib_slices, dtype=np.float32)
 
     held_out_raw = resampled_ecg[60 * 256:]
     held_out_windows = held_out_raw.reshape(-1, 256)
 
     print(f"[*] Data Hygiene Partition:")
-    print(f"    - Calibration Split : {len(calib_windows)} augmented windows (0 - 60s)")
+    print(f"    - Calibration Split : {len(calib_windows):,} dense stride-4 augmented windows (0 - 60s)")
     print(f"    - Held-Out Test Set : {len(held_out_windows)} non-overlapping windows (60 - 300s, 4 minutes held-out)\n")
 
-    # 3. Model Training on Multi-Regime Distribution + Calibration Windows
-    print(f"[*] Training 1D-VAE system ({epochs_base} base epochs, {epochs_finetune} fine-tune epochs)...")
-    synthetic_ds = PhysiologicalDataset(num_samples=1000, seed=42)
-    syn_tensor = torch.from_numpy(synthetic_ds.clean_data).float()
-    calib_tensor = torch.from_numpy(calib_windows).unsqueeze(1).float()
-    combined_tensor = torch.cat([syn_tensor, calib_tensor], dim=0)
-
-    train_loader = DataLoader(TensorDataset(combined_tensor), batch_size=32, shuffle=True)
+    # 3. Two-Stage Pre-Training Transfer & Domain Adaptation
+    print(f"[*] Stage 1: Pre-training 1D-VAE on Synthetic Multi-Regime Distribution ({epochs_base} epochs)...")
+    synthetic_ds = PhysiologicalDataset(num_samples=1200, seed=42)
+    syn_loader = DataLoader(synthetic_ds, batch_size=32, shuffle=True)
 
     model = Biotelemetry1DVAE(in_channels=1, signal_length=256, latent_dim=16, bottleneck_bits=8, num_flags=4)
     model.to(device)
@@ -203,11 +208,12 @@ def run_real_waveform_benchmark(
     for epoch in range(1, epochs_base + 1):
         total_loss = 0.0
         count = 0
-        for (batch_x,) in train_loader:
+        for batch_x in syn_loader:
+            batch_x = batch_x[0] if isinstance(batch_x, (list, tuple)) else batch_x
             batch_x = batch_x.to(device)
             optimizer.zero_grad()
             recon_x, mu, log_var = model(batch_x, deterministic=False)
-            loss_dict = model.loss_function(recon_x, batch_x, mu, log_var, beta=1e-4)
+            loss_dict = model.loss_function(recon_x, batch_x, mu, log_var, beta=1e-4, alpha_focal=4.0)
             loss = loss_dict['loss']
             loss.backward()
             optimizer.step()
@@ -215,18 +221,39 @@ def run_real_waveform_benchmark(
             count += batch_x.size(0)
         scheduler.step()
         if epoch % 5 == 0 or epoch == epochs_base:
-            print(f"    Epoch {epoch:2d}/{epochs_base:2d} | Loss: {total_loss / count:.6f}")
+            print(f"    Pre-train Epoch {epoch:2d}/{epochs_base:2d} | Loss: {total_loss / count:.6f}")
+
+    print(f"\n[*] Stage 2: Adapting to Dense Clinical Training Split with Focal QRS Loss (12 epochs)...")
+    calib_loader = DataLoader(TensorDataset(torch.from_numpy(calib_windows).unsqueeze(1)),
+                              batch_size=64, shuffle=True)
+    optimizer_adapt = torch.optim.Adam(model.parameters(), lr=3e-4, weight_decay=1e-5)
+    for epoch in range(1, 13):
+        total_loss = 0.0
+        count = 0
+        for (batch_x,) in calib_loader:
+            batch_x = batch_x.to(device)
+            optimizer_adapt.zero_grad()
+            recon_x, mu, log_var = model(batch_x, deterministic=False)
+            loss_dict = model.loss_function(recon_x, batch_x, mu, log_var, beta=1e-4, alpha_focal=4.5)
+            loss = loss_dict['loss']
+            loss.backward()
+            optimizer_adapt.step()
+            total_loss += loss.item() * batch_x.size(0)
+            count += batch_x.size(0)
+        if epoch % 4 == 0 or epoch == 12:
+            print(f"    Adapt Epoch {epoch:2d}/12 | Loss: {total_loss / count:.6f}")
 
     # 4. Quantization Calibration with 99.5th Percentile Clipping
     print("\n[*] Calibrating INT8 quantization grid with 99.5th-percentile clipping...")
-    model.calibrate_quantization(train_loader, device=device, num_batches=30, percentile_clip=99.5)
+    model.calibrate_quantization(calib_loader, device=device, num_batches=30, percentile_clip=99.5)
     scale = model.encoder.latent_scale.item()
     zp = int(model.encoder.latent_zero_point.item())
     print(f"    INT8 Scale Factor: {scale:.6f}, Zero-Point: {zp}")
 
-    # 5. Latent-Shift Fine-Tuning with FiLM Modulation & Derivative Loss
-    print("[*] Fine-tuning FiLM decoder on discrete INT8 latents with derivative loss...")
-    model.fine_tune_latent_shift(train_loader, epochs=epochs_finetune, lr=3e-4, lambda_deriv=0.35,
+    # 5. Latent-Shift Fine-Tuning with FiLM Modulation & Focal QRS Loss
+    print("[*] Fine-tuning FiLM decoder on discrete INT8 latents with focal QRS loss...")
+    model.fine_tune_latent_shift(calib_loader, epochs=epochs_finetune, lr=3.5e-4,
+                                 lambda_deriv=0.20, alpha_focal=4.5,
                                  mode='int8', use_flags=True, device=device)
 
     # 6. Clinical Sub-segment Categorization on Held-Out Data
