@@ -1,0 +1,104 @@
+# Project Dolphin Hat v2.0 - Material Library
+newmtl Translucent_Marine_PEEK
+Ka 0.1 0.3 0.6
+Kd 0.18 0.48 0.78
+Ks 0.8 0.8 0.9
+Ns 80.0
+d 0.75
+illum 2
+
+newmtl Anodized_Base_Chassis
+Ka 0.15 0.16 0.18
+Kd 0.22 0.24 0.27
+Ks 0.5 0.5 0.5
+Ns 45.0
+d 1.0
+illum 2
+
+newmtl Ceramic_Patch
+Ka 0.8 0.75 0.65
+Kd 0.92 0.88 0.82
+Ks 0.3 0.3 0.3
+Ns 20.0
+d 1.0
+illum 1
+
+newmtl Stainless_316L
+Ka 0.4 0.4 0.45
+Kd 0.75 0.78 0.82
+Ks 0.95 0.95 0.95
+Ns 95.0
+d 1.0
+illum 2
+
+newmtl FR4_Green_PCB
+Ka 0.05 0.25 0.1
+Kd 0.1 0.52 0.22
+Ks 0.3 0.3 0.3
+Ns 30.0
+d 1.0
+illum 2
+
+newmtl Nickel_RF_Shield
+Ka 0.4 0.4 0.42
+Kd 0.82 0.82 0.85
+Ks 0.9 0.9 0.9
+Ns 70.0
+d 1.0
+illum 2
+
+newmtl IC_Epoxy_Black
+Ka 0.05 0.05 0.05
+Kd 0.12 0.12 0.12
+Ks 0.2 0.2 0.2
+Ns 15.0
+d 1.0
+illum 1
+
+newmtl Gold_Plated_RF
+Ka 0.4 0.3 0.1
+Kd 0.85 0.70 0.25
+Ks 0.9 0.8 0.4
+Ns 75.0
+d 1.0
+illum 2
+
+newmtl Tadiran_Orange_Cell
+Ka 0.4 0.2 0.05
+Kd 0.95 0.45 0.10
+Ks 0.4 0.4 0.4
+Ns 35.0
+d 1.0
+illum 2
+
+newmtl Pure_Gold_Electrodes
+Ka 0.5 0.4 0.1
+Kd 0.98 0.82 0.18
+Ks 0.95 0.90 0.5
+Ns 90.0
+d 1.0
+illum 2
+
+newmtl Sapphire_Glass
+Ka 0.2 0.5 0.6
+Kd 0.5 0.85 0.95
+Ks 0.9 0.95 1.0
+Ns 100.0
+d 0.8
+illum 2
+
+newmtl Titanium_Sensor
+Ka 0.3 0.3 0.35
+Kd 0.65 0.68 0.72
+Ks 0.8 0.8 0.85
+Ns 60.0
+d 1.0
+illum 2
+
+newmtl Bio_Silicone_Clear
+Ka 0.3 0.3 0.35
+Kd 0.85 0.88 0.92
+Ks 0.6 0.6 0.7
+Ns 50.0
+d 0.65
+illum 2
