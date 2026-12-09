@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Project Dolphin Hat — Technical Portfolio</title>
+<style>
+  @page {
+    size: A4;
+    margin: 0;
+  }
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  body {
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    color: #262626;
+    background: #ffffff;
+    font-size: 8.9pt;
+    line-height: 1.38;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .page {
+    position: relative;
+    width: 210mm;
+    height: 297mm;
+    padding: 15mm 19mm 20mm 19mm;
+    background: #ffffff;
+    overflow: hidden;
+    page-break-after: always;
+  }
+  .page:last-child {
+    page-break-after: auto;
+  }
+
+  /* Minimalist corner geometry matching reference letterhead */
+  .corner-tl {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 30mm;
+    height: 30mm;
+    pointer-events: none;
+  }
+  .corner-br {
+    position: absolute;
+    bottom: 0;
+    right: 0;
+    width: 30mm;
+    height: 30mm;
+    pointer-events: none;
+  }
+
+  /* Header */
+  .doc-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding-bottom: 3.2mm;
+    margin-bottom: 4mm;
+    border-bottom: 1.2pt solid #00897B;
+    padding-left: 9mm;
+  }
+  .brand-block h1 {
+    font-size: 16pt;
+    font-weight: 700;
+    color: #1A1A1A;
+    letter-spacing: -0.2pt;
+    line-height: 1.15;
+  }
+  .brand-block .subtitle {
+    font-size: 9pt;
+    color: #00796B;
+    font-weight: 600;
+    margin-top: 0.8mm;
+  }
+  .meta-block {
+    text-align: right;
+    font-size: 8pt;
+    color: #555555;
+    line-height: 1.3;
+  }
+  .meta-block a {
+    color: #00796B;
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  /* Section Styling */
+  h2 {
+    font-size: 10pt;
+    font-weight: 700;
+    color: #00796B;
+    text-transform: uppercase;
+    letter-spacing: 0.4pt;
+    margin-top: 3.5mm;
+    margin-bottom: 1.6mm;
+    padding-bottom: 0.6mm;
+    border-bottom: 0.6pt solid #D9E2E1;
+  }
+  p {
+    margin-bottom: 1.8mm;
+    text-align: left;
+  }
+  ul {
+    margin-left: 4.5mm;
+    margin-bottom: 1.8mm;
+  }
+  li {
+    margin-bottom: 1.1mm;
+  }
+  strong {
+    color: #1A1A1A;
+    font-weight: 600;
+  }
+  code {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 8pt;
+    background: #F4F6F6;
+    padding: 0.15mm 0.9mm;
+    border-radius: 1.5pt;
+    color: #1F2933;
+  }
+
+  /* Two-column layout for hardware/prototype */
+  .two-col {
+    display: flex;
+    gap: 4.5mm;
+    align-items: flex-start;
+    margin-top: 1.2mm;
+    margin-bottom: 2mm;
+  }
+  .col-left {
+    flex: 1.02;
+  }
+  .col-right {
+    flex: 0.98;
+  }
+
+  .figure-box {
+    border: 0.75pt solid #D0D7D6;
+    background: #FAFBFB;
+    padding: 2mm;
+    border-radius: 2pt;
+  }
+  .figure-caption {
+    font-size: 7.5pt;
+    color: #525252;
+    margin-top: 1mm;
+    line-height: 1.28;
+  }
+
+  /* Clean Engineering Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 1.2mm;
+    margin-bottom: 2mm;
+    font-size: 8pt;
+  }
+  th {
+    background: #EFF5F4;
+    color: #1A1A1A;
+    font-weight: 600;
+    text-align: left;
+    padding: 1.3mm 2mm;
+    border-top: 1pt solid #00897B;
+    border-bottom: 0.8pt solid #B2CBC8;
+  }
+  td {
+    padding: 1.1mm 2mm;
+    border-bottom: 0.5pt solid #E5E7EB;
+    color: #333333;
+  }
+  tr:last-child td {
+    border-bottom: 0.8pt solid #B2CBC8;
+  }
+
+  .callout {
+    border-left: 2.5pt solid #00897B;
+    background: #F6FAFA;
+    padding: 1.8mm 2.8mm;
+    margin-top: 2mm;
+    font-size: 8.3pt;
+    color: #262626;
+  }
+
+  /* Page 2 Top Mini Header */
+  .page2-header {
+    display: flex;
+    justify-content: space-between;
+    font-size: 7.8pt;
+    color: #666666;
+    padding-bottom: 1.8mm;
+    margin-bottom: 2.8mm;
+    border-bottom: 0.6pt solid #D9E2E1;
+    padding-left: 9mm;
+  }
+
+  /* Footer */
+  .doc-footer {
+    position: absolute;
+    bottom: 10mm;
+    left: 19mm;
+    right: 33mm;
+    font-size: 7.6pt;
+    color: #666666;
+    border-top: 0.5pt solid #E0E0E0;
+    padding-top: 1.6mm;
+    display: flex;
+    justify-content: space-between;
+  }
+  .doc-footer a {
+    color: #00796B;
+    text-decoration: none;
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== PAGE 1 ==================== -->
+<div class="page">
+  <svg class="corner-tl" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <polygon points="0,0 56,0 0,56" fill="#00897B"/>
+    <polygon points="24,14 66,56 24,56" fill="#9E9E9E"/>
+  </svg>
+  <svg class="corner-br" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <polygon points="100,100 44,100 100,44" fill="#00897B"/>
+    <polygon points="76,86 34,44 76,44" fill="#9E9E9E"/>
+  </svg>
+
+  <header class="doc-header">
+    <div class="brand-block">
+      <h1>Project Dolphin Hat</h1>
+      <div class="subtitle">Edge-AI Biotelemetry Compression Architecture (v2.0)</div>
+    </div>
+    <div class="meta-block">
+      <div><strong>Omar Elboray</strong></div>
+      <div>Embedded ML &amp; Systems Architecture</div>
+      <div><a href="https://github.com/OmarElboray/project-dolphin-hat">github.com/OmarElboray/project-dolphin-hat</a></div>
+    </div>
+  </header>
+
+  <h2>1. Problem Statement &amp; Engineering Approach</h2>
+  <p>
+    Non-invasive physiological monitoring of free-ranging cetaceans (such as ECG, PPG, or EEG during deep dives) faces a fundamental physical bottleneck: radio waves do not propagate through seawater. A biologging tag must record continuously while submerged, then transmit its buffered data during brief 15&ndash;30 second breathing intervals at the surface over narrowband satellite (Iridium SBD, 340-byte MTU, ~1.5 W TX) or LPWAN links.
+  </p>
+  <p>
+    Transmitting raw 16-bit waveforms (512&ndash;1,024 bytes/s) exhausts battery capacity and exceeds surface airtime windows. Conversely, transmitting only summary heart-rate scalars discards waveform morphology needed to identify diving arrhythmias, hypoxic T-wave changes, or motion artifacts. Rather than treating compression as a generic signal-processing step, I framed this as a <strong>co-design problem across MCU memory, fixed-point neural encoding, and server-side reconstruction</strong>: push lossy semantic compression onto an ultra-low-power ESP32-S3, keep SRAM strictly bounded, and shift reconstruction complexity to the ground server.
+  </p>
+
+  <h2>2. Prototype Enclosure &amp; Hardware Architecture</h2>
+  <div class="two-col">
+    <div class="col-left">
+      <div class="figure-box">
+        <svg viewBox="0 0 360 176" width="100%" xmlns="http://www.w3.org/2000/svg">
+          <path d="M 35 92 C 35 58, 95 34, 195 34 C 275 34, 325 58, 325 85 L 325 95 C 280 101, 210 105, 175 105 C 125 105, 65 100, 35 92 Z" fill="#EBF3F2" stroke="#00796B" stroke-width="1.6"/>
+          <line x1="38" y1="85" x2="322" y2="85" stroke="#616161" stroke-width="0.8" stroke-dasharray="3,2"/>
+          <rect x="175" y="32" width="46" height="8" rx="1.5" fill="#D7CCC8" stroke="#5D4037" stroke-width="1"/>
+          <rect x="248" y="35" width="3" height="10" fill="#757575"/>
+          <rect x="256" y="36" width="3" height="10" fill="#757575"/>
+          <rect x="148" y="46" width="76" height="14" rx="1.5" fill="#FFF8E1" stroke="#B7791F" stroke-width="1"/>
+          <text x="186" y="56" font-size="7.5" text-anchor="middle" fill="#744210" font-family="Segoe UI, Arial">Iridium 9603 SBD</text>
+          <rect x="108" y="64" width="142" height="10" rx="1" fill="#E8F5E9" stroke="#2E7D32" stroke-width="1"/>
+          <rect x="188" y="59" width="34" height="5" fill="#B0BEC5" stroke="#455A64" stroke-width="0.8"/>
+          <text x="148" y="71.5" font-size="7" text-anchor="middle" fill="#1B5E20" font-family="Segoe UI, Arial">ESP32-S3 + AFE</text>
+          <rect x="86" y="78" width="84" height="15" rx="6" fill="#FBE9E7" stroke="#D84315" stroke-width="1"/>
+          <text x="128" y="88" font-size="7" text-anchor="middle" fill="#BF360C" font-family="Segoe UI, Arial">3.6V LiSOCl2 (2400 mAh)</text>
+          <circle cx="72" cy="97" r="4" fill="#90A4AE" stroke="#37474F" stroke-width="0.8"/>
+          <rect x="135" y="99" width="16" height="5" fill="#FFD54F" stroke="#F57F17" stroke-width="0.8"/>
+          <rect x="215" y="99" width="22" height="5" fill="#B2EBF2" stroke="#00838F" stroke-width="0.8"/>
+          <path d="M 75 100 L 65 118 L 95 118 L 85 100 Z" fill="#ECEFF1" stroke="#607D8B" stroke-width="1"/>
+          <path d="M 255 97 L 245 115 L 275 115 L 265 97 Z" fill="#ECEFF1" stroke="#607D8B" stroke-width="1"/>
+          <line x1="35" y1="133" x2="325" y2="133" stroke="#424242" stroke-width="0.8"/>
+          <line x1="35" y1="129" x2="35" y2="137" stroke="#424242" stroke-width="0.8"/>
+          <line x1="325" y1="129" x2="325" y2="137" stroke="#424242" stroke-width="0.8"/>
+          <text x="180" y="144" font-size="7.8" text-anchor="middle" fill="#333333" font-family="Segoe UI, Arial">160 mm Length x 58 mm Width x 32 mm Height (PEEK, 200 bar)</text>
+          <line x1="198" y1="32" x2="198" y2="19" stroke="#616161" stroke-width="0.7"/>
+          <text x="198" y="15" font-size="7.2" text-anchor="middle" fill="#333333" font-family="Segoe UI, Arial">1621 MHz Ceramic Patch</text>
+          <line x1="254" y1="35" x2="290" y2="19" stroke="#616161" stroke-width="0.7"/>
+          <text x="292" y="15" font-size="7.2" text-anchor="start" fill="#333333" font-family="Segoe UI, Arial">Wet/Dry Pins</text>
+          <line x1="143" y1="104" x2="143" y2="122" stroke="#616161" stroke-width="0.7"/>
+          <text x="143" y="128" font-size="7" text-anchor="middle" fill="#333333" font-family="Segoe UI, Arial">Gold ECG</text>
+          <line x1="226" y1="104" x2="226" y2="122" stroke="#616161" stroke-width="0.7"/>
+          <text x="226" y="128" font-size="7" text-anchor="middle" fill="#333333" font-family="Segoe UI, Arial">Sapphire PPG</text>
+          <text x="180" y="162" font-size="7.2" text-anchor="middle" fill="#555555" font-family="Segoe UI, Arial">4x Silicone Suction Cups + MS5837 Depth Port (R=95 mm dorsal saddle)</text>
+        </svg>
+        <div class="figure-caption">
+          <strong>Figure 1:</strong> Parametric CAD prototype (<code>cad/dolphin_hat_enclosure.scad</code>). Low-drag PEEK housing with O-ring seal, dual 316L saltwater surfacing pins, and ventral ECG/PPG/pressure ports.
+        </div>
+      </div>
+    </div>
+    <div class="col-right">
+      <p style="margin-top:0;">
+        <strong>Dual-Core FreeRTOS Topology:</strong> On the ESP32-S3 (Xtensa LX7 @ 240 MHz), real-time I/O and neural inference are pinned to separate cores:
+      </p>
+      <ul>
+        <li><strong>Core 0 (Acquisition &amp; Framing):</strong> Samples physiological AFE channels, runs the <code>DiveStateMachine</code> (<code>SUBMERGED_LOGGING</code> vs. <code>SURFACED_BURST_TX</code>), and manages a 10-slot RTC-retained <code>DolphinPriorityDiveBuffer</code>.</li>
+        <li><strong>Core 1 (Integer Inference):</strong> Runs an <i>O</i>(<i>N</i>) integer signal-quality pass (bypassing neural inference if <code>FLAG_LEAD_OFF</code> triggers), then executes a 4-stage strided 1D-CNN encoder using <code>esp-nn</code> SIMD intrinsics.</li>
+      </ul>
+      <p>
+        <strong>Compression Architecture:</strong> Each 256-sample window (1,024 B float32) passes through four strided INT8 Conv1D stages (<code>256&rarr;128&rarr;64&rarr;32&rarr;16</code>) and a dense projection to a <strong>16-byte INT8 latent vector</strong> (849,920 MACs, <code>1.97 ms</code> latency, <code>292 &micro;J</code>). Ten windows batch into one <strong>196-byte</strong> <code>DolphinSuperFrame</code> with bit-packed per-window status flags and dive-time offsets.
+      </p>
+    </div>
+  </div>
+
+  <h2>3. Compression &amp; Telemetry Pipeline</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Pipeline Stage</th>
+        <th>Payload / Memory</th>
+        <th>Engineering Rationale</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Edge Encoder (MCU)</strong></td>
+        <td>50,544 B Flash / 8 KB SRAM</td>
+        <td>Strided Conv1D preserves phase/timing without destructive global pooling; INT8 weights &amp; INT32 accumulators.</td>
+      </tr>
+      <tr>
+        <td><strong>Single Window / SuperFrame</strong></td>
+        <td>28 B / 196 B (10 windows)</td>
+        <td>Fits inside one 340-byte Iridium SBD burst; bit-packs 4-bit flags (<code>[15:12]</code>) and 12-bit offset (<code>[11:0]</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Priority-Triage Buffer</strong></td>
+        <td>5 Priority + 5 Periodic slots</td>
+        <td>Prevents FIFO overwrite during 10-minute dives by locking ectopic/bradycardia events in slots 0&ndash;4.</td>
+      </tr>
+      <tr>
+        <td><strong>Server Decoder (Ground)</strong></td>
+        <td>FiLM-Conditioned 1D-VAE</td>
+        <td>Reconstructs full 256-sample waveforms; modulated by MCU status flags at zero extra edge compute.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="doc-footer">
+    <span>Project Dolphin Hat v2.0 &mdash; Technical Portfolio</span>
+    <span>Page 1 of 2</span>
+  </div>
+</div>
+
+<!-- ==================== PAGE 2 ==================== -->
+<div class="page">
+  <svg class="corner-tl" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <polygon points="0,0 56,0 0,56" fill="#00897B"/>
+    <polygon points="24,14 66,56 24,56" fill="#9E9E9E"/>
+  </svg>
+  <svg class="corner-br" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <polygon points="100,100 44,100 100,44" fill="#00897B"/>
+    <polygon points="76,86 34,44 76,44" fill="#9E9E9E"/>
+  </svg>
+
+  <div class="page2-header">
+    <span>Project Dolphin Hat v2.0 &mdash; Test Results, Iteration &amp; Limitations</span>
+    <span><a href="https://github.com/OmarElboray/project-dolphin-hat" style="color:#00796B;text-decoration:none;">github.com/OmarElboray/project-dolphin-hat</a></span>
+  </div>
+
+  <h2>4. Test Results &amp; Measurement Scope</h2>
+  <p>
+    <strong>Early Prototype Result (98% Payload Reduction):</strong> In the initial v1 feasibility test on an early <strong>simulated 100 Hz waveform</strong>, encoding raw 16-bit time-series samples into a compact latent vector achieved a <strong>98% payload reduction</strong> (50:1 compression). <em>Precision note:</em> this 98% result came from an early simulated 100 Hz waveform test and is <strong>not</strong> validated compression of recorded dolphin EEG.
+  </p>
+  <p>
+    In v2.0, the encoder was standardized to 256-sample windows (1,024 B float32 &rarr; 16 B INT8 latent = 64:1 raw compression, or 28 B framed) and evaluated with morphological preservation metrics (Peak-Normalized PRD, R-peak timing jitter, amplitude error, and false-beat hallucinations) across synthetic dive regimes and held-out human clinical ECG:
+  </p>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Evaluation Dataset &amp; Condition</th>
+        <th>Peak-Norm PRD</th>
+        <th>Timing Jitter</th>
+        <th>Amp Error</th>
+        <th>Sensitivity / Hallucinations</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Simulated Normal Sinus (60&ndash;90 BPM)</strong></td>
+        <td>4.98 %</td>
+        <td>1.56 ms</td>
+        <td>1.39 %</td>
+        <td>94.0 % / 0 false beats</td>
+      </tr>
+      <tr>
+        <td><strong>Simulated Diving Bradycardia (12&ndash;22 BPM)</strong></td>
+        <td>4.21 %</td>
+        <td>0.94 ms</td>
+        <td>1.48 %</td>
+        <td>100.0 % / 0 false beats (0.0149 mV iso RMSE)</td>
+      </tr>
+      <tr>
+        <td><strong>Simulated Ectopic PVC &amp; Hypoxic T-Wave</strong></td>
+        <td>4.97 %</td>
+        <td>0.78&ndash;2.58 ms</td>
+        <td>1.35&ndash;1.83 %</td>
+        <td>100.0 % / 0 false beats</td>
+      </tr>
+      <tr>
+        <td><strong>MIT-BIH Record 208 (4-min held-out human ECG)</strong></td>
+        <td>9.84 % (sinus)</td>
+        <td>3.49 ms</td>
+        <td>6.51 %</td>
+        <td>96.0 % / 0 false beats (10.81% full strip)</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>
+    <strong>Verification &amp; Energy Model:</strong> All 17 unit tests (<code>tests/test_model.py</code>, <code>tests/test_morphology.py</code>) and bit-exact integer Conv1D parity checks (<code>tests/hil_verification.py</code>) pass on host. Analytical profiling (<code>ml_pipeline/energy_budget.py</code>) estimates <code>0.292 mJ</code> per inference window versus <code>3.75 J</code> for one 196-byte Iridium SBD burst (90% RF energy savings over 10 unbatched windows).
+  </p>
+
+  <h2>5. Changes Made After Professor Manger's Colleague's Feedback</h2>
+  <p>
+    Reviewing the initial design with Professor Manger's colleague exposed four embedded-ML flaws in our early prototype. Rather than tuning hyperparameters, I refactored the firmware and training pipeline around those constraints:
+  </p>
+  <ul>
+    <li><strong>Three-Bucket SRAM Budgeting:</strong> Early headers used <code>DRAM_ATTR</code>, placing 50.5 KB of weights in internal SRAM. I moved Bucket 1 weights to Flash DROM (<code>const alignas(16)</code> verified with <code>esp_ptr_in_drom()</code>, 0 B SRAM), isolated Bucket 2 activations in a static <code>4 KB</code> ping-pong arena, and reserved Bucket 3 (<code>4 KB</code>) for <code>esp-nn</code> SIMD scratchpads with zero <code>malloc</code>/<code>new</code> calls.</li>
+    <li><strong>Stripping On-Device Stochastic Sampling:</strong> A standard VAE samples &epsilon; ~ <i>N</i>(0, <i>I</i>) at the bottleneck, wasting MCU compute and injecting non-reproducible noise into telemetry. I stripped sampling from deployment so the ESP32-S3 deterministically outputs quantized latent means &mu;<sub>q</sub> only.</li>
+    <li><strong>End-to-End Integer Execution &amp; Latent-Shift Fine-Tuning:</strong> Our first C++ draft ran float32 convolutions and quantized only at the output head. I replaced all 4 Conv1D stages with true INT8 weights/activations and INT32 accumulators, and added server-side <em>Latent-Shift Fine-Tuning</em> (freezing the integer encoder and fine-tuning the decoder on quantized &mu;<sub>q</sub> with focal QRS loss) to compensate for fixed-point rounding drift.</li>
+    <li><strong>Morphological Metrics &amp; Minimal Op Registration:</strong> MSE/PRD alone hid R-peak clipping and flatline denominator blowup in bradycardia. I added Peak-Normalized PRD, peak timing jitter, and FWHM duration metrics, and constrained TFLM to <code>MicroMutableOpResolver</code> registering only the exact Conv/FC/LeakyReLU ops.</li>
+  </ul>
+
+  <h2>6. Identified Limitations &amp; Open Engineering Gaps</h2>
+  <ul>
+    <li><strong>No Recorded Dolphin EEG/ECG Validation:</strong> Current benchmarks use synthetic physiological waveforms and human MIT-BIH ECG. Cetacean cranial/thoracic impedance, blubber attenuation, and dive-motion artifacts are not yet validated on live animal recordings.</li>
+    <li><strong>Host-Only Firmware Verification:</strong> Integer Conv1D parity is verified in Python/C++ host simulation, but full <code>idf.py build</code> compilation and physical ESP32-S3 + ADS1292R + Iridium 9603 bench power profiling remain pending.</li>
+    <li><strong>Phase Sensitivity of Dense Bottleneck:</strong> Because <code>FC(1024&rarr;16)</code> is not translation-equivariant, dense stride-4 phase augmentation was required during MIT-BIH adaptation to prevent amplitude clipping across beat positions.</li>
+  </ul>
+
+  <div class="callout">
+    <strong>Source Code &amp; Reproducibility:</strong> Firmware headers, PyTorch QAT/latent-shift scripts, OpenSCAD enclosure files, and verification tests are available at <a href="https://github.com/OmarElboray/project-dolphin-hat" style="color:#00796B;font-weight:600;text-decoration:none;">https://github.com/OmarElboray/project-dolphin-hat</a>.
+  </div>
+
+  <div class="doc-footer">
+    <span>Omar Elboray &mdash; Project Dolphin Hat v2.0</span>
+    <span>Page 2 of 2</span>
+  </div>
+</div>
+
+</body>
+</html>
